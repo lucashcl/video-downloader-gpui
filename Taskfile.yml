@@ -1,0 +1,155 @@
+version: '3'
+
+tasks:
+  default:
+    desc: Lista as tarefas disponíveis
+    silent: true
+    cmds:
+      - task --list
+
+  run:
+    desc: Executa o aplicativo em modo debug
+    aliases: [dev]
+    cmds:
+      - cargo run --locked{{if .CLI_ARGS}} -- {{.CLI_ARGS}}{{end}}
+
+  run:release:
+    desc: Executa o aplicativo em modo release
+    cmds:
+      - cargo run --locked --release{{if .CLI_ARGS}} -- {{.CLI_ARGS}}{{end}}
+
+  check:
+    desc: Verifica a compilação de todos os alvos
+    cmds:
+      - cargo check --locked --all-targets
+
+  fmt:
+    desc: Formata o código com rustfmt
+    cmds:
+      - cargo fmt
+
+  fmt:check:
+    desc: Verifica a formatação com rustfmt
+    cmds:
+      - cargo fmt -- --check
+
+  lint:
+    desc: Executa o Clippy tratando avisos como erros
+    aliases: [clippy]
+    cmds:
+      - cargo clippy --locked --all-targets -- -D warnings
+
+  test:
+    desc: Executa os testes unitários
+    cmds:
+      - cargo test --locked {{.CLI_ARGS}}
+
+  test:integration:
+    desc: Executa os testes de integração (requer yt-dlp e ffmpeg no PATH)
+    cmds:
+      - cargo test --locked -- --ignored {{.CLI_ARGS}}
+
+  test:all:
+    desc: Executa testes unitários e de integração
+    cmds:
+      - task: test
+      - task: test:integration
+
+  verify:
+    desc: Executa verificação completa (formatação, Clippy e testes unitários)
+    aliases: [ci]
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: test
+
+  build:
+    desc: Compila o binário em modo release
+    cmds:
+      - cargo build --locked --release
+
+  build:debug:
+    desc: Compila o binário em modo debug
+    cmds:
+      - cargo build --locked
+
+  build:linux:
+    desc: Gera o AppImage para Linux x86_64
+    platforms: [linux/amd64]
+    deps: [linuxdeploy]
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      # O strip embarcado no linuxdeploy não lê as seções RELR do Fedora.
+      NO_STRIP: '1'
+      LDAI_OUTPUT: '{{.TASKFILE_DIR}}/dist/VideoDownloader-x86_64.AppImage'
+    cmds:
+      - cargo build --locked --release --target-dir target
+      - mkdir -p dist
+      - rm -rf target/packaging/AppDir
+      - >-
+        target/packaging/linuxdeploy-x86_64.AppImage
+        --appdir "{{.TASKFILE_DIR}}/target/packaging/AppDir"
+        --executable target/release/videodownloader-desktop
+        --desktop-file packaging/videodownloader-desktop.desktop
+        --icon-file packaging/videodownloader-desktop.png
+        --output appimage
+
+  linuxdeploy:
+    internal: true
+    platforms: [linux/amd64]
+    status:
+      - test -x target/packaging/linuxdeploy-x86_64.AppImage
+    cmds:
+      - mkdir -p target/packaging
+      - >-
+        curl --fail --location --retry 2
+        --output target/packaging/linuxdeploy-x86_64.AppImage.tmp
+        https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+      - chmod +x target/packaging/linuxdeploy-x86_64.AppImage.tmp
+      - mv -f target/packaging/linuxdeploy-x86_64.AppImage.tmp target/packaging/linuxdeploy-x86_64.AppImage
+
+  build:windows:
+    desc: Gera o executável para Windows x64
+    platforms: [windows]
+    cmds:
+      - cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir target
+      - >-
+        powershell.exe -NoProfile -NonInteractive -Command
+        '$ErrorActionPreference = "Stop";
+        New-Item -ItemType Directory -Path dist -Force | Out-Null;
+        Copy-Item -LiteralPath target/x86_64-pc-windows-msvc/release/videodownloader-desktop.exe
+        -Destination dist/VideoDownloader-x64.exe -Force'
+
+  build:windows:installer:
+    desc: Gera o instalador Inno Setup para Windows x64
+    platforms: [windows]
+    deps: [build:windows]
+    cmds:
+      - >-
+        powershell.exe -NoProfile -NonInteractive -Command
+        '$ErrorActionPreference = "Stop";
+        $version = (Select-String -Path Cargo.toml -Pattern "^version\s*=\s*\"([^\"]+)\"" | Select-Object -First 1).Matches.Groups[1].Value;
+        if (-not $version) { throw "Não foi possível ler a versão em Cargo.toml" };
+        $iscc = (Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source);
+        if (-not $iscc) {
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          );
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+        };
+        if (-not $iscc) { throw "Inno Setup 6 (ISCC.exe) não encontrado. Instale via: winget install JRSoftware.InnoSetup" };
+        & $iscc "/DAppVersion=$version" "packaging\windows\VideoDownloader.iss";
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }'
+
+  clean:dist:
+    desc: Remove os pacotes gerados em dist/
+    cmds:
+      - rm -rf dist target/packaging/AppDir
+
+  clean:
+    desc: Remove artefatos de compilação e pacotes gerados
+    cmds:
+      - cargo clean
+      - rm -rf dist

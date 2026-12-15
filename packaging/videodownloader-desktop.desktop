@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=VideoDownloader
+Comment=Download videos and extract audio
+Exec=videodownloader-desktop
+Icon=videodownloader-desktop
+Terminal=false
+Categories=AudioVideo;

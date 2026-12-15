@@ -1,0 +1,751 @@
+#[cfg(all(test, unix))]
+mod integration_tests;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use gpui_kit::RenderImage;
+
+use anyhow::{Context, Result, bail, ensure};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use crate::instance::ActivationServer;
+use crate::media::{self, Update};
+use crate::model::{
+    Choice, DefaultQuality, Download, FileState, Filter, Format, Metadata, PAGE_SIZE, Preview,
+    QUEUE_LIMIT, Settings, Status, now, video_url, youtube_thumbnail,
+};
+use crate::store::Store;
+use crate::tools::{self, Job, ToolsStatus};
+
+type Thumbnails = BTreeMap<String, Option<Arc<RenderImage>>>;
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub settings: Option<Settings>,
+    pub active: Arc<[Download]>,
+    /// Downloads finalizados que atendem ao filtro, do mais recente ao mais antigo.
+    pub history: Arc<[Download]>,
+    /// Quantos itens finalizados foram pedidos; cresce com `Request::LoadMore`.
+    pub limit: usize,
+    pub more: bool,
+    pub filter: Filter,
+    pub query: String,
+    /// Deslocamento do horário local em relação ao UTC, em segundos.
+    pub utc_offset: i64,
+    /// Quantos finalizados existem: (todos, concluídos, com erro), sem filtro nem busca.
+    pub history_counts: (usize, usize, usize),
+    pub preview: Option<(String, Preview)>,
+    thumbnails: Arc<Thumbnails>,
+    pub notice: Option<String>,
+    /// Quantos pedidos de salvar configurações já foram processados.
+    pub saves: u64,
+    /// Erro do último salvamento, mostrado em Configurações.
+    pub save_error: Option<String>,
+    pub stopped: bool,
+    pub tools: ToolsStatus,
+}
+
+impl Snapshot {
+    fn new(settings: Settings) -> Self {
+        Self {
+            settings: Some(settings),
+            limit: PAGE_SIZE,
+            ..Self::default()
+        }
+    }
+
+    pub fn thumbnail(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
+        self.thumbnails.get(url?)?.clone()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Request {
+    Enqueue(String, Choice),
+    Preview(String),
+    Cancel(i64),
+    Retry(i64),
+    OpenFolder(i64),
+    OpenFile(i64),
+    Remove {
+        id: i64,
+        delete_file: bool,
+    },
+    /// Carrega mais itens finalizados.
+    LoadMore,
+    /// Troca o filtro e a busca da lista, voltando ao primeiro bloco.
+    Filter(Filter, String),
+    /// Apaga os registros finalizados, sem tocar nos arquivos.
+    ClearHistory,
+    SaveSettings(Settings),
+    InstallTools,
+    CheckToolUpdates,
+}
+
+const DOWNLOAD_SLOTS: usize = 4;
+
+pub struct Backend {
+    pub requests: mpsc::Sender<Request>,
+    pub updates: watch::Receiver<Snapshot>,
+    pub activations: watch::Receiver<u64>,
+    shutdown: oneshot::Sender<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Backend {
+    pub fn start(activation: Option<ActivationServer>) -> Result<Self> {
+        let (requests, pending) = mpsc::channel(32);
+        let (state, updates) = watch::channel(Snapshot::default());
+        let (activation_tx, activations) = watch::channel(0_u64);
+        let (shutdown, stop) = oneshot::channel();
+        let thread = thread::Builder::new()
+            .name("download-worker".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("Não foi possível iniciar a fila.")
+                    .and_then(|runtime| {
+                        let _activation_task =
+                            activation.map(|server| runtime.spawn(server.serve(activation_tx)));
+                        let database =
+                            Store::open().context("Não foi possível abrir os dados do port.")?;
+                        runtime.block_on(run(database, pending, &state, stop, DOWNLOAD_SLOTS))
+                    });
+                if let Err(error) = result {
+                    state.send_modify(|snapshot| {
+                        snapshot.notice = Some(format!("{error:#}"));
+                        snapshot.stopped = true;
+                    });
+                }
+            })?;
+        Ok(Self {
+            requests,
+            updates,
+            activations,
+            shutdown,
+            thread,
+        })
+    }
+
+    pub fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        if self.thread.join().is_err() {
+            eprintln!("O serviço de downloads terminou inesperadamente.");
+        }
+    }
+}
+
+enum Event {
+    Thumbnail(String, Option<Arc<RenderImage>>),
+    Finished(i64, Result<Option<PathBuf>>),
+    Preview(String, String, Result<Metadata>),
+    Tools(tools::Outcome),
+}
+
+struct Queue {
+    download_slots: usize,
+    store: Store,
+    http: reqwest::Client,
+    settings: Settings,
+    jobs: BTreeMap<i64, Download>,
+    running: BTreeMap<i64, Option<oneshot::Sender<()>>>,
+    preview_cancel: Option<oneshot::Sender<()>>,
+    thumbnail_tasks: BTreeSet<String>,
+    progress: mpsc::Sender<(i64, Update)>,
+    tasks: JoinSet<Event>,
+    snapshot: Snapshot,
+    tools_busy: bool,
+    tools_progress: mpsc::Sender<String>,
+    staged_update: bool,
+}
+
+async fn run(
+    (store, settings): (Store, Settings),
+    mut requests: mpsc::Receiver<Request>,
+    updates: &watch::Sender<Snapshot>,
+    mut stop: oneshot::Receiver<()>,
+    download_slots: usize,
+) -> Result<()> {
+    let (progress, mut inbox) = mpsc::channel(64);
+    let (tools_progress, mut tools_inbox) = mpsc::channel(16);
+    let mut queue = Queue {
+        download_slots,
+        store,
+        http: media::http_client()?,
+        settings: settings.clone(),
+        jobs: BTreeMap::new(),
+        running: BTreeMap::new(),
+        preview_cancel: None,
+        thumbnail_tasks: BTreeSet::new(),
+        progress,
+        tasks: JoinSet::new(),
+        snapshot: Snapshot::new(settings),
+        tools_busy: false,
+        tools_progress,
+        staged_update: false,
+    };
+    queue.load_history()?;
+    queue.load_thumbnails();
+    queue.publish(updates);
+
+    let mut refreshed = tokio::time::interval(Duration::from_millis(125));
+    refreshed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tools_check = tokio::time::interval(tools::CHECK_INTERVAL);
+    tools_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut dirty = false;
+    let result = loop {
+        tokio::select! {
+            _ = &mut stop => break Ok(()),
+            request = requests.recv() => {
+                let Some(request) = request else { break Ok(()); };
+                queue.snapshot.notice = None;
+                if let Err(error) = queue.request(request).await {
+                    queue.snapshot.notice = Some(format!("{error:#}"));
+                }
+            },
+            Some((id, update)) = inbox.recv() => {
+                let metadata_changed = matches!(update, Update::Metadata(_));
+                dirty |= queue.update_job(id, update);
+                if metadata_changed {
+                    queue.load_thumbnails();
+                }
+                continue;
+            },
+            Some(result) = queue.tasks.join_next() => {
+                // Apply the final title even if the task finished before the progress tick.
+                while let Ok((id, update)) = inbox.try_recv() {
+                    queue.update_job(id, update);
+                }
+                if let Err(error) = result.context("Uma tarefa de download foi interrompida.")
+                    .and_then(|event| queue.finish(event))
+                {
+                    break Err(error.context("Não foi possível atualizar a fila."));
+                }
+            },
+            _ = tools_check.tick() => queue.start_tools(Job::Detect {
+                auto_update: queue.settings.auto_update,
+            }),
+            Some(text) = tools_inbox.recv() => {
+                dirty |= queue.tools_busy;
+                if queue.tools_busy {
+                    queue.snapshot.tools.busy = Some(text);
+                }
+                continue;
+            },
+            _ = refreshed.tick() => {
+                if dirty {
+                    queue.publish(updates);
+                    dirty = false;
+                }
+                continue;
+            }
+        }
+        if let Err(error) = queue.start_pending() {
+            queue.snapshot.notice = Some(format!("Não foi possível iniciar a fila. {error:#}"));
+        }
+        queue.load_thumbnails();
+        queue.publish(updates);
+        dirty = false;
+    };
+
+    for cancel in queue.running.values_mut().filter_map(Option::take) {
+        let _ = cancel.send(());
+    }
+    if let Some(cancel) = queue.preview_cancel.take() {
+        let _ = cancel.send(());
+    }
+    let mut result = result;
+    while let Some(event) = queue.tasks.join_next().await {
+        if let Ok(Event::Finished(id, download)) = event
+            && let Err(error) = queue.persist_result(id, download)
+            && result.is_ok()
+        {
+            result = Err(error);
+        }
+    }
+
+    result
+}
+
+impl Queue {
+    fn publish(&mut self, updates: &watch::Sender<Snapshot>) {
+        self.snapshot.active = self.jobs.values().cloned().collect();
+        updates.send_replace(self.snapshot.clone());
+    }
+
+    fn load_thumbnails(&mut self) {
+        let preview = match &self.snapshot.preview {
+            Some((_, Preview::Ready(metadata))) => metadata.thumbnail_url.as_deref(),
+            _ => None,
+        };
+        let desired: Vec<&str> = preview
+            .into_iter()
+            .chain(
+                self.jobs
+                    .values()
+                    .chain(self.snapshot.history.iter())
+                    .filter_map(|item| item.thumbnail_url.as_deref()),
+            )
+            .collect();
+        let desired_set: BTreeSet<&str> = desired.iter().copied().collect();
+
+        let mut available_slots = 4usize.saturating_sub(self.thumbnail_tasks.len());
+        let thumbnails = Arc::make_mut(&mut self.snapshot.thumbnails);
+        thumbnails.retain(|url, _| desired_set.contains(url.as_str()));
+        for url in desired {
+            if available_slots == 0 {
+                break;
+            }
+            if thumbnails.contains_key(url) || !self.thumbnail_tasks.insert(url.to_owned()) {
+                continue;
+            }
+            thumbnails.insert(url.to_owned(), None);
+            let url = url.to_owned();
+            let http = self.http.clone();
+            self.tasks.spawn(async move {
+                let image = crate::thumbnail::load(&http, &url).await.ok();
+                Event::Thumbnail(url, image)
+            });
+            available_slots -= 1;
+        }
+    }
+
+    fn load_history(&mut self) -> Result<()> {
+        let (mut items, more) = self.store.history(
+            self.snapshot.limit,
+            self.snapshot.filter,
+            &self.snapshot.query,
+        )?;
+        for item in &mut items {
+            if item.thumbnail_url.is_none() {
+                item.thumbnail_url = self
+                    .store
+                    .metadata(&item.url)?
+                    .and_then(|info| info.thumbnail_url);
+            }
+            if let Status::Completed(path) = &item.status {
+                item.file = match std::fs::metadata(path) {
+                    Ok(file) => FileState::Present(file.len()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => FileState::Missing,
+                    Err(_) => FileState::Unknown,
+                };
+            }
+        }
+        self.snapshot.history = items.into();
+        self.snapshot.more = more;
+        self.snapshot.utc_offset = self.store.utc_offset()?;
+        self.snapshot.history_counts = self.store.history_counts()?;
+        Ok(())
+    }
+
+    async fn request(&mut self, request: Request) -> Result<()> {
+        match request {
+            Request::Enqueue(url, choice) => self.enqueue(&url, choice),
+            Request::Preview(url) => self.preview(url),
+            Request::Retry(id) => self.retry(id),
+            Request::Cancel(id) => self.cancel(id),
+            Request::OpenFolder(id) => self.open_output(id, false).await,
+            Request::OpenFile(id) => self.open_output(id, true).await,
+            Request::Remove { id, delete_file } => self.remove(id, delete_file).await,
+            Request::LoadMore => {
+                if self.snapshot.more {
+                    self.snapshot.limit += PAGE_SIZE;
+                    self.load_history()?;
+                }
+                Ok(())
+            }
+            Request::Filter(filter, query) => {
+                self.snapshot.filter = filter;
+                self.snapshot.query = query;
+                self.snapshot.limit = PAGE_SIZE;
+                self.load_history()
+            }
+            Request::ClearHistory => {
+                let removed = self.store.clear_history()?;
+                self.snapshot.limit = PAGE_SIZE;
+                self.load_history()?;
+                self.snapshot.notice = Some(match removed {
+                    0 => "O histórico já estava vazio.".into(),
+                    1 => "1 registro removido do histórico.".into(),
+                    _ => format!("{removed} registros removidos do histórico."),
+                });
+                Ok(())
+            }
+            Request::InstallTools => {
+                ensure!(!self.tools_busy, "Aguarde a operação em andamento.");
+                self.start_tools(Job::Install);
+                Ok(())
+            }
+            Request::CheckToolUpdates => {
+                ensure!(!self.tools_busy, "Aguarde a operação em andamento.");
+                self.start_tools(Job::CheckNow);
+                Ok(())
+            }
+            Request::SaveSettings(settings) => {
+                self.snapshot.saves += 1;
+                match self.store.save_settings(&settings) {
+                    Ok(()) => {
+                        self.snapshot.save_error = None;
+                        self.snapshot.settings = Some(settings.clone());
+                        self.settings = settings;
+                    }
+                    // Reported next to the settings; the previous values stay in effect.
+                    Err(error) => self.snapshot.save_error = Some(format!("{error:#}")),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn start_tools(&mut self, job: Job) {
+        if self.tools_busy {
+            return;
+        }
+        self.tools_busy = true;
+        self.snapshot.tools.busy = Some("Verificando ferramentas…".into());
+        let progress = self.tools_progress.clone();
+        self.tasks.spawn(async move {
+            Event::Tools(
+                tools::run(job, |text| {
+                    let _ = progress.try_send(text);
+                })
+                .await,
+            )
+        });
+    }
+
+    /// Troca o `yt-dlp` quando nenhum processo dele está em uso.
+    fn apply_staged_update(&mut self) {
+        if !self.staged_update || !self.running.is_empty() || self.preview_cancel.is_some() {
+            return;
+        }
+        match tools::apply_staged() {
+            Ok(true) => {
+                self.staged_update = false;
+                self.snapshot.tools.message = Some("yt-dlp atualizado.".into());
+                self.start_tools(Job::Detect { auto_update: false });
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.staged_update = false;
+                self.snapshot.tools.message = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    fn enqueue(&mut self, raw: &str, choice: Choice) -> Result<()> {
+        let format = choice.format;
+        let url = video_url(raw)?;
+        let url = url.as_str();
+        self.check_queue(url, format)?;
+        let metadata = self.store.metadata(url)?;
+        let mut item = Download {
+            id: 0,
+            url: url.into(),
+            format,
+            folder: self.settings.output_folder.clone(),
+            title: metadata.as_ref().map(|metadata| metadata.title.clone()),
+            duration: metadata.as_ref().and_then(|metadata| metadata.duration),
+            thumbnail_url: metadata
+                .and_then(|metadata| metadata.thumbnail_url)
+                .or_else(|| youtube_thumbnail(url)),
+            status: Status::Pending,
+            progress: 0,
+            created_at: Some(now()),
+            finished_at: None,
+            speed: None,
+            eta: None,
+            file: FileState::Unknown,
+            max_height: choice.max_height.filter(|_| format == Format::Video),
+            subtitles: choice.subtitles && format == Format::Video,
+            height: None,
+        };
+        item.id = self.store.insert(&item)?;
+        self.jobs.insert(item.id, item);
+        Ok(())
+    }
+
+    fn check_queue(&self, url: &str, format: Format) -> Result<()> {
+        ensure!(self.jobs.len() < QUEUE_LIMIT, "A fila está cheia.");
+        ensure!(
+            !self
+                .jobs
+                .values()
+                .any(|item| item.url == url && item.format == format),
+            "Esse link já está na fila para o mesmo formato."
+        );
+        Ok(())
+    }
+
+    fn retry(&mut self, id: i64) -> Result<()> {
+        let mut item = self.store.find(id)?.context("Download não encontrado.")?;
+        let retryable = match &item.status {
+            Status::Failed(_) | Status::Cancelled => true,
+            // A completed download can be fetched again once its file is gone.
+            Status::Completed(path) => std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound),
+            _ => false,
+        };
+        if !retryable {
+            bail!(
+                "Só é possível baixar de novo um download que falhou, foi cancelado ou cujo \
+                 arquivo não existe mais."
+            );
+        }
+        self.check_queue(&item.url, item.format)?;
+        item.status = Status::Pending;
+        item.progress = 0;
+        item.finished_at = None;
+        item.created_at = Some(now());
+        self.store.update(&item)?;
+        self.jobs.insert(id, item);
+        self.load_history()
+    }
+
+    fn cancel(&mut self, id: i64) -> Result<()> {
+        if let Some(item) = self.jobs.get_mut(&id) {
+            if let Some(cancel) = self.running.get_mut(&id) {
+                if let Some(cancel) = cancel.take() {
+                    let _ = cancel.send(());
+                    item.status = Status::Cancelling;
+                }
+            } else {
+                let mut item = item.clone();
+                item.status = Status::Cancelled;
+                item.finished_at = Some(now());
+                self.store.update(&item)?;
+                self.jobs.remove(&id);
+                self.load_history()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_pending(&mut self) -> Result<()> {
+        for item in self.jobs.values_mut() {
+            if self.running.len() >= self.download_slots {
+                break;
+            }
+            if !matches!(item.status, Status::Pending) {
+                continue;
+            }
+            let mut job = item.clone();
+            job.status = Status::Running;
+            self.store.update(&job)?;
+            item.status = Status::Running;
+            let (cancel, cancelled) = oneshot::channel();
+            self.running.insert(job.id, Some(cancel));
+            let progress = self.progress.clone();
+            let concurrent_fragments = self.settings.concurrent_fragments;
+            self.tasks.spawn(async move {
+                let result = media::download(
+                    &job,
+                    concurrent_fragments,
+                    |update| {
+                        let _ = progress.try_send((job.id, update));
+                    },
+                    async {
+                        let _ = cancelled.await;
+                    },
+                )
+                .await;
+                Event::Finished(job.id, result)
+            });
+        }
+        Ok(())
+    }
+
+    fn preview(&mut self, raw: String) -> Result<()> {
+        let url = video_url(&raw)?;
+        if matches!(&self.snapshot.preview, Some((key, Preview::Loading)) if *key == raw) {
+            return Ok(());
+        }
+        // A newer link replaces the pending lookup; its late result is ignored in `finish`.
+        if let Some(cancel) = self.preview_cancel.take() {
+            let _ = cancel.send(());
+        }
+        // "Perguntar" needs the list of resolutions, which only yt-dlp gives.
+        let formats = self.settings.default_quality == DefaultQuality::Ask;
+        let cached = self
+            .store
+            .metadata(url.as_str())?
+            .filter(|info| !formats || info.qualities.is_some());
+        if let Some(mut info) = cached {
+            info.thumbnail_url = info
+                .thumbnail_url
+                .or_else(|| youtube_thumbnail(url.as_str()));
+            self.snapshot.preview = Some((raw, Preview::Ready(info)));
+        } else {
+            self.snapshot.preview = Some((raw.clone(), Preview::Loading));
+            let (cancel, cancelled) = oneshot::channel();
+            self.preview_cancel = Some(cancel);
+            let http = self.http.clone();
+            self.tasks.spawn(async move {
+                let info = media::metadata(&http, &url, formats, cancelled).await;
+                Event::Preview(raw, url.into(), info)
+            });
+        }
+        Ok(())
+    }
+
+    fn update_job(&mut self, id: i64, update: Update) -> bool {
+        let Some(item) = self.jobs.get_mut(&id) else {
+            return false;
+        };
+        if !matches!(item.status, Status::Running) {
+            return false;
+        }
+        match update {
+            Update::Metadata(info) => {
+                item.title = Some(info.title);
+                item.duration = info.duration.or(item.duration);
+                item.height = info.height.or(item.height);
+                if info.thumbnail_url.is_some() {
+                    item.thumbnail_url = info.thumbnail_url;
+                }
+            }
+            Update::Progress(progress) => {
+                let changed = item.speed != progress.speed || item.eta != progress.eta;
+                item.speed = progress.speed;
+                item.eta = progress.eta;
+                // yt-dlp may reset its percentage between audio and video streams.
+                let Some(percent) = progress.percent.map(|percent| percent.min(99)) else {
+                    return changed;
+                };
+                if percent <= item.progress {
+                    return changed;
+                }
+                item.progress = percent;
+            }
+        }
+        true
+    }
+
+    fn finish(&mut self, event: Event) -> Result<()> {
+        match event {
+            Event::Thumbnail(url, image) => {
+                self.thumbnail_tasks.remove(&url);
+                if let Some(slot) = Arc::make_mut(&mut self.snapshot.thumbnails).get_mut(&url) {
+                    *slot = image;
+                }
+            }
+            Event::Finished(id, result) => {
+                self.persist_result(id, result)?;
+                self.load_history()?;
+                self.apply_staged_update();
+            }
+            Event::Tools(outcome) => {
+                self.tools_busy = false;
+                self.staged_update |= outcome.staged;
+                // Tool messages belong to Settings › Ferramentas, not to the global notice.
+                self.snapshot.tools = outcome.status;
+                self.apply_staged_update();
+            }
+            Event::Preview(raw, url, result) => {
+                let current = self
+                    .snapshot
+                    .preview
+                    .as_ref()
+                    .is_some_and(|(key, _)| *key == raw);
+                if current {
+                    self.preview_cancel = None;
+                }
+                let preview = match result {
+                    Ok(mut info) => {
+                        info.thumbnail_url = info.thumbnail_url.or_else(|| youtube_thumbnail(&url));
+                        for item in self.jobs.values_mut().filter(|item| item.url == url) {
+                            if item.thumbnail_url.is_none() {
+                                item.thumbnail_url.clone_from(&info.thumbnail_url);
+                            }
+                        }
+                        if let Err(error) = self.store.save_metadata(&url, &info) {
+                            self.snapshot.notice =
+                                Some(format!("Não foi possível salvar o cache. {error:#}"));
+                        }
+                        if info.thumbnail_url.is_some()
+                            && self
+                                .snapshot
+                                .history
+                                .iter()
+                                .any(|item| item.url == url && item.thumbnail_url.is_none())
+                        {
+                            self.load_history()?;
+                        }
+                        Preview::Ready(info)
+                    }
+                    Err(error) => Preview::Failed(format!("{error:#}")),
+                };
+                if current {
+                    self.snapshot.preview = Some((raw, preview));
+                }
+                self.apply_staged_update();
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_result(&mut self, id: i64, result: Result<Option<PathBuf>>) -> Result<()> {
+        self.running.remove(&id);
+        if let Some(mut item) = self.jobs.remove(&id) {
+            item.status = match result {
+                Ok(Some(path)) => Status::Completed(path),
+                Ok(None) => Status::Cancelled,
+                Err(error) => Status::Failed(format!("{error:#}")),
+            };
+            item.finished_at = Some(now());
+            item.speed = None;
+            item.eta = None;
+            self.store.update(&item)?;
+        }
+        Ok(())
+    }
+
+    async fn open_output(&mut self, id: i64, file: bool) -> Result<()> {
+        let item = self.store.find(id)?.context("Download não encontrado.")?;
+        let Status::Completed(path) = item.status else {
+            bail!("Download incompleto.");
+        };
+        let path = match media::checked_output(&item.folder, &path, id, item.format).await {
+            Ok(path) => path,
+            Err(error) => {
+                // Show "Arquivo não encontrado" on the card if it was moved or deleted.
+                self.load_history()?;
+                return Err(error);
+            }
+        };
+        if file {
+            open::that_detached(&path).context("Não foi possível abrir o arquivo.")
+        } else {
+            let folder = path.parent().context("Pasta de saída inválida.")?;
+            open::that_detached(folder).context("Não foi possível abrir a pasta.")
+        }
+    }
+
+    async fn remove(&mut self, id: i64, delete_file: bool) -> Result<()> {
+        let item = self.store.find(id)?.context("Download não encontrado.")?;
+        ensure!(
+            !item.status.is_active(),
+            "Cancele o download antes de remover."
+        );
+        if delete_file && let Status::Completed(path) = item.status {
+            match tokio::fs::symlink_metadata(&path).await {
+                Ok(_) => {
+                    let path = media::checked_output(&item.folder, &path, id, item.format).await?;
+                    tokio::fs::remove_file(path)
+                        .await
+                        .context("Não foi possível apagar o arquivo.")?;
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Não foi possível localizar o arquivo."),
+            }
+        }
+        self.store.remove(id)?;
+        self.load_history()
+    }
+}
