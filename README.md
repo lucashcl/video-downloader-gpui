@@ -10,6 +10,20 @@ de saída, o formato e a qualidade padrão (Melhor, 1080p, 720p ou Perguntar) e 
 independentemente desse ajuste. Configurações antigas usam o padrão de quatro fragmentos
 até que o ajuste seja salvo.
 
+## Capturas de tela
+
+### Tela principal e histórico de downloads
+
+![Tela principal com campo de link, filtros, busca e histórico de downloads](docs/screenshots/downloads.png)
+
+### Prévia do vídeo e escolha de qualidade
+
+![Prévia do vídeo com miniatura, resoluções disponíveis, opção de legendas e pasta de saída](docs/screenshots/preview.png)
+
+### Configurações e ferramentas
+
+![Tela de configurações com pasta de saída, formato, qualidade padrão, conexões simultâneas e status de yt-dlp e ffmpeg](docs/screenshots/settings.png)
+
 ## Executar no Fedora
 
 Use Rust 1.92 ou mais recente e mantenha `yt-dlp` e `ffmpeg` no `PATH`. O `ffmpeg`
