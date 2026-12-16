@@ -485,18 +485,6 @@ impl Desktop {
         .detach();
     }
 
-    fn activate_download(&mut self, id: i64, missing: bool, cx: &mut Context<Self>) {
-        if !self.ready() {
-            return;
-        }
-        if missing {
-            self.feedback = Some("O arquivo não foi encontrado na pasta de saída.".into());
-            cx.notify();
-        } else {
-            self.send(Request::OpenFile(id), cx);
-        }
-    }
-
     fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(url));
         self.feedback = Some("Link copiado.".into());
@@ -1039,8 +1027,6 @@ impl Desktop {
         let id = item.id;
         let missing =
             matches!(item.status, Status::Completed(_)) && item.file == FileState::Missing;
-        let completed = matches!(item.status, Status::Completed(_)) && !missing;
-        let clickable = completed || missing;
         let title = SharedString::from(item.title.as_deref().unwrap_or(&item.url));
         let row_group = SharedString::from(format!("download-row-{id}"));
 
@@ -1053,30 +1039,19 @@ impl Desktop {
             .read(cx)
             .clone();
         let row_focused = row_focus.contains_focused(window, cx);
-        let row_focus_key = row_focus.clone();
 
         let body = self.row_body(item, &title, missing, now);
         let thumb = row_thumbnail(
             self.snapshot.thumbnail(item.thumbnail_url.as_deref()),
             item.duration,
-            completed,
             missing,
-            row_group.clone(),
-            row_focused,
         );
         let actions = self.row_actions(item, missing, row_group.clone(), row_focused, cx);
-        let row_label = if missing {
-            format!("{title} — arquivo não encontrado")
-        } else {
-            format!("Abrir {title}")
-        };
 
         div()
             .id(SharedString::from(format!("download-{id}")))
             .group(row_group)
             .track_focus(&row_focus)
-            .tab_index(0)
-            .tab_stop(clickable)
             .flex()
             .items_center()
             .gap_3()
@@ -1084,27 +1059,8 @@ impl Desktop {
             .rounded(px(10.))
             .px(px(10.))
             .py(px(8.))
-            .border_1()
-            .border_color(gpui_kit::transparent_black())
             .hover(|style| style.bg(rgb(SURFACE)))
             .when(row_focused, |row| row.bg(rgb(SURFACE)))
-            .when(clickable, |row| {
-                row.cursor_pointer()
-                    .aria_label(row_label)
-                    .focus_visible(|style| style.bg(rgb(SURFACE)).border_color(rgb(ACCENT)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.activate_download(id, missing, cx);
-                    }))
-                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
-                        if row_focus_key.is_focused(window)
-                            && event.keystroke.key == "enter"
-                            && !event.keystroke.modifiers.modified()
-                        {
-                            cx.stop_propagation();
-                            view.activate_download(id, missing, cx);
-                        }
-                    }))
-            })
             .child(thumb)
             .child(body)
             .child(actions)
@@ -1251,17 +1207,10 @@ impl Desktop {
         row_group: SharedString,
         row_focused: bool,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let id = item.id;
         let ready = self.ready();
-        // Stop click/mouse propagation so action buttons never open the row underneath.
-        let actions = row()
-            .id(SharedString::from(format!("actions-wrap-{id}")))
-            .flex_shrink_0()
-            .gap_1()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation());
+        let actions = row().flex_shrink_0().gap_1();
 
         if item.status.is_active() {
             return actions.child(
@@ -1274,7 +1223,6 @@ impl Desktop {
                 )
                 .inactive(!ready || matches!(item.status, Status::Cancelling))
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.stop_propagation();
                     view.send(Request::Cancel(id), cx);
                 })),
             );
@@ -1292,7 +1240,6 @@ impl Desktop {
                 )
                 .inactive(!ready)
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.stop_propagation();
                     view.send(Request::OpenFolder(id), cx);
                 })),
             )
@@ -1304,7 +1251,6 @@ impl Desktop {
                 )
                 .inactive(!ready)
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.stop_propagation();
                     view.send(Request::Retry(id), cx);
                 })),
             )
@@ -1314,7 +1260,6 @@ impl Desktop {
                     .icon(app_icon("lucide/rotate-ccw", 16.))
                     .inactive(!ready)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        cx.stop_propagation();
                         view.send(Request::Retry(id), cx);
                     })),
             )
@@ -1982,16 +1927,8 @@ fn progress_bar(progress: u8) -> Div {
         )
 }
 
-/// Miniatura compacta 96×54 (16:9) da linha de download, com selo de duração e
-/// sobreposição de reprodução ao passar o mouse ou focar a linha.
-fn row_thumbnail(
-    image: Option<Arc<RenderImage>>,
-    duration: Option<f64>,
-    playable: bool,
-    dimmed: bool,
-    row_group: SharedString,
-    row_focused: bool,
-) -> Div {
+/// Miniatura compacta 96×54 (16:9) da linha de download, com selo de duração.
+fn row_thumbnail(image: Option<Arc<RenderImage>>, duration: Option<f64>, dimmed: bool) -> Div {
     let frame = div()
         .relative()
         .flex()
@@ -2012,24 +1949,6 @@ fn row_thumbnail(
                 .text_color(rgb(OUTLINE)),
         ),
     };
-    let frame = frame.when(playable, |frame| {
-        frame.child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(Hsla::from(rgb(0x0000_0000)).opacity(0.45))
-                .opacity(if row_focused { 1. } else { 0. })
-                .group_hover(row_group, |style| style.opacity(1.))
-                .child(
-                    Icon::new(IconName::Play)
-                        .with_size(px(20.))
-                        .text_color(rgb(TEXT)),
-                ),
-        )
-    });
     frame.when_some(duration.and_then(format::duration), |frame, duration| {
         frame.child(
             div()

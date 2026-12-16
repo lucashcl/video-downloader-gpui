@@ -71,7 +71,6 @@ pub enum Request {
     Cancel(i64),
     Retry(i64),
     OpenFolder(i64),
-    OpenFile(i64),
     Remove {
         id: i64,
         delete_file: bool,
@@ -350,8 +349,7 @@ impl Queue {
             Request::Preview(url) => self.preview(url),
             Request::Retry(id) => self.retry(id),
             Request::Cancel(id) => self.cancel(id),
-            Request::OpenFolder(id) => self.open_output(id, false).await,
-            Request::OpenFile(id) => self.open_output(id, true).await,
+            Request::OpenFolder(id) => self.open_folder(id).await,
             Request::Remove { id, delete_file } => self.remove(id, delete_file).await,
             Request::LoadMore => {
                 if self.snapshot.more {
@@ -706,7 +704,7 @@ impl Queue {
         Ok(())
     }
 
-    async fn open_output(&mut self, id: i64, file: bool) -> Result<()> {
+    async fn open_folder(&mut self, id: i64) -> Result<()> {
         let item = self.store.find(id)?.context("Download não encontrado.")?;
         let Status::Completed(path) = item.status else {
             bail!("Download incompleto.");
@@ -719,12 +717,8 @@ impl Queue {
                 return Err(error);
             }
         };
-        if file {
-            open::that_detached(&path).context("Não foi possível abrir o arquivo.")
-        } else {
-            let folder = path.parent().context("Pasta de saída inválida.")?;
-            open::that_detached(folder).context("Não foi possível abrir a pasta.")
-        }
+        let folder = path.parent().context("Pasta de saída inválida.")?;
+        open::that_detached(folder).context("Não foi possível abrir a pasta.")
     }
 
     async fn remove(&mut self, id: i64, delete_file: bool) -> Result<()> {
