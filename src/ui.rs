@@ -105,6 +105,7 @@ pub struct Desktop {
     dismissed_notice: Option<String>,
     details: Option<DownloadDetails>,
     details_focus: FocusHandle,
+    preview_focus: FocusHandle,
     save_status: Option<SaveStatus>,
     /// Esconde o "Salvo" depois de alguns segundos.
     save_timer: Option<Task<()>>,
@@ -150,7 +151,15 @@ impl Desktop {
                     if snapshot.saves != view.snapshot.saves {
                         view.saved(snapshot.save_error.clone(), window, cx);
                     }
+                    let link = view.link(cx);
+                    let was_previewing =
+                        view.page == Page::Downloads && view.preview_of(&link).is_some();
                     view.snapshot = snapshot;
+                    let is_previewing =
+                        view.page == Page::Downloads && view.preview_of(&link).is_some();
+                    if !was_previewing && is_previewing {
+                        view.preview_focus.focus(window, cx);
+                    }
                     view.reset_empty_filter(window, cx);
                     cx.notify();
                 });
@@ -180,6 +189,7 @@ impl Desktop {
             dismissed_notice: None,
             details: None,
             details_focus: cx.focus_handle(),
+            preview_focus: cx.focus_handle(),
             save_status: None,
             save_timer: None,
             _subscriptions: subscriptions,
@@ -310,6 +320,9 @@ impl Desktop {
             .preview
             .as_ref()
             .is_some_and(|(key, _)| *key == link);
+        if known && self.page == Page::Downloads {
+            self.preview_focus.focus(window, cx);
+        }
         self.preview_task = (previewable(&link) && !known && self.ready()).then(|| {
             cx.spawn_in(window, async move |view, cx| {
                 cx.background_executor()
@@ -381,6 +394,11 @@ impl Desktop {
             (Format::Video, Some(height)) => format!("Baixar {}", height_label(height)).into(),
             (Format::Video, None) => "Baixar vídeo".into(),
         }
+    }
+
+    fn cancel_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_task = None;
+        self.set_link("", window, cx);
     }
 
     fn start_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -538,38 +556,17 @@ impl Desktop {
 
     fn downloads(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let link = self.link(cx);
-        let preview = self.preview_of(&link);
-        let content = match preview {
-            Some(preview) => div()
-                .id("preview-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .px_5()
-                        .pb_8()
-                        .child(self.preview_card(&link, preview, cx)),
-                )
-                .into_any_element(),
-            None => column()
-                .gap_0()
-                .flex_1()
-                .min_h_0()
-                .children(self.list_toolbar(window, cx))
-                .child(self.download_list(window, cx))
-                .into_any_element(),
-        };
         column()
             .flex_1()
             .min_h_0()
             .gap_0()
-            .child(self.link_entry(&link, preview.is_some(), window, cx))
+            .child(self.link_entry(&link, window, cx))
             .children(self.missing_tools_alert(cx))
-            .child(content)
+            .children(self.list_toolbar(cx))
+            .child(self.download_list(window, cx))
     }
 
-    fn link_entry(&self, link: &str, previewing: bool, window: &Window, cx: &Context<Self>) -> Div {
+    fn link_entry(&self, link: &str, window: &Window, cx: &Context<Self>) -> Div {
         let focused = self
             .url
             .read(cx)
@@ -596,11 +593,7 @@ impl Desktop {
             .rounded_lg()
             .bg(rgb(SURFACE))
             .border_1()
-            .border_color(rgb(if focused || previewing {
-                ACCENT
-            } else {
-                CONTROL_BORDER
-            }))
+            .border_color(rgb(if focused { ACCENT } else { CONTROL_BORDER }))
             .h(px(CONTROL_HEIGHT))
             .pr_1()
             .child(
@@ -614,15 +607,21 @@ impl Desktop {
             .gap_3()
             .p_5()
             .child(url_field)
-            .child(self.format_picker(cx))
-            .when(!previewing, |row| {
+            .child(
+                primary(
+                    "download",
+                    "Baixar",
+                    self.ready() && video_url(link).is_ok(),
+                )
+                .on_click(cx.listener(|view, _, window, cx| view.start_download(window, cx))),
+            )
+            .when(!client_title_bar(window), |row| {
                 row.child(
-                    primary(
-                        "download",
-                        "Baixar",
-                        self.ready() && video_url(link).is_ok(),
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| view.start_download(window, cx))),
+                    square_button("open-settings", "Configurações", app_icon("kmp/gear", 18.))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.page = Page::Settings;
+                            cx.notify();
+                        })),
                 )
             })
     }
@@ -631,10 +630,10 @@ impl Desktop {
         segmented([Format::Video, Format::Audio].map(|format| {
             segment(
                 SharedString::from(format!("format-{}", format.label())),
-                short_name(format),
+                format.name(),
                 self.format == format,
             )
-            .tooltip(format.name())
+            .flex_1()
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.format = format;
                 cx.notify();
@@ -642,129 +641,277 @@ impl Desktop {
         }))
     }
 
-    /// Prévia grande do link colado: carregando, pronta ou com erro.
-    fn preview_card(&self, link: &str, preview: &Preview, cx: &Context<Self>) -> Div {
-        let (image, duration) = match preview {
+    /// Cabeçalho de mídia do modal: miniatura 16:9 com duração, título e autor.
+    fn preview_media(&self, preview: &Preview) -> Div {
+        let (image, duration, loading) = match preview {
+            Preview::Loading => (None, None, true),
             Preview::Ready(info) => (
                 self.snapshot.thumbnail(info.thumbnail_url.as_deref()),
                 info.duration,
+                false,
             ),
-            _ => (None, None),
+            Preview::Failed(_) => (None, None, false),
         };
-        let about = match preview {
+        let info_col = match preview {
             Preview::Loading => column()
                 .gap_2()
-                .child(Skeleton::new().h(px(20.)).w(relative(0.9)))
-                .child(Skeleton::new().h(px(14.)).w(relative(0.5)))
-                .child(muted("Buscando informações do vídeo…")),
+                .flex_1()
+                .min_w_0()
+                .child(Skeleton::new().h(px(18.)).w(relative(0.92)).rounded_sm())
+                .child(Skeleton::new().h(px(14.)).w(relative(0.55)).rounded_sm())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(OUTLINE))
+                        .child("Buscando informações do vídeo…"),
+                ),
             Preview::Ready(info) => {
-                let mut meta = Vec::new();
-                meta.extend(info.author.clone());
-                meta.extend(info.duration.and_then(format::duration));
+                let title = SharedString::from(info.title.clone());
+                let title_tip = title.clone();
                 column()
-                    .gap_2()
+                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
                     .child(
                         div()
-                            .text_size(px(17.))
-                            .line_clamp(3)
+                            .id("preview-title")
+                            .text_size(px(15.))
+                            .line_clamp(2)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(SharedString::from(info.title.clone())),
+                            .text_color(rgb(TEXT))
+                            .child(title)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(title_tip.clone()).build(window, cx)
+                            }),
                     )
-                    .when(!meta.is_empty(), |this| this.child(muted(meta.join(" · "))))
+                    .when_some(info.author.clone(), |col, author| {
+                        col.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .truncate()
+                                .child(format!("Por {author}")),
+                        )
+                    })
             }
             Preview::Failed(error) => column()
-                .gap_2()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(ERROR))
-                        .child("Não foi possível obter as informações do vídeo."),
+                        .child("Não foi possível obter as informações."),
                 )
                 .child(muted(format::error_summary(error)))
-                .child(muted("Você ainda pode tentar baixar.")),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(OUTLINE))
+                        .child("Você ainda pode tentar baixar."),
+                ),
         };
+        row()
+            .items_start()
+            .gap_3()
+            .p_3()
+            .rounded_lg()
+            .bg(rgb(INSET))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(thumbnail(image, duration, 160., loading))
+            .child(info_col)
+    }
+
+    fn preview_folder_row(&self) -> Stateful<Div> {
         let folder = self
             .snapshot
             .settings
             .as_ref()
             .map(|settings| settings.output_folder.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let video = self.format == Format::Video;
-        let details = column()
-            .gap_4()
-            .flex_1()
-            .min_w(px(240.))
-            .child(self.quality_section(link, preview, cx))
-            .when(video, |details| {
-                details.child(
-                    Checkbox::new("subtitles")
-                        .label("Baixar legendas, se existirem")
-                        .checked(self.subtitles)
-                        .tab_index(0)
-                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                            view.subtitles = *checked;
-                            cx.notify();
-                        })),
-                )
-            })
-            .child(detail_row("Pasta", folder))
-            .child(div().flex_1())
+        let folder_tip = SharedString::from(folder.clone());
+        row()
+            .id("preview-folder")
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(rgb(INSET))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(app_icon("kmp/folder", 15.).text_color(rgb(OUTLINE)))
             .child(
-                row()
-                    .justify_end()
-                    .gap_3()
-                    .child(
-                        outline_button("cancel-preview", "Cancelar").on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.set_link("", window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        primary("confirm-download", self.download_label(link), self.ready())
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.start_download(window, cx)),
-                            ),
-                    ),
-            );
-        card()
-            .flex_row()
-            .flex_wrap()
-            .items_stretch()
-            .gap_6()
-            .p_5()
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(OUTLINE))
+                    .child("Salvar em"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(folder),
+            )
+            .tooltip(move |window, cx| Tooltip::new(folder_tip.clone()).build(window, cx))
+    }
+
+    fn preview_body(&self, link: &str, preview: &Preview, cx: &Context<Self>) -> Stateful<Div> {
+        let video = self.format == Format::Video;
+        div()
+            .id("preview-body")
+            .min_h_0()
+            .overflow_y_scroll()
             .child(
                 column()
+                    .p_5()
                     .gap_4()
-                    .w(px(320.))
-                    .flex_shrink_0()
-                    .child(thumbnail(image, duration, 320.))
-                    .child(about),
+                    .child(self.preview_media(preview))
+                    .child(
+                        column()
+                            .gap_2()
+                            .child(eyebrow("Formato"))
+                            .child(self.format_picker(cx)),
+                    )
+                    .child(self.quality_section(link, preview, cx))
+                    .when(video, |body| {
+                        body.child(
+                            Checkbox::new("subtitles")
+                                .label("Baixar legendas, se existirem")
+                                .checked(self.subtitles)
+                                .tab_index(0)
+                                .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                                    view.subtitles = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(self.preview_folder_row()),
             )
-            .child(details)
+    }
+
+    /// Modal de confirmação do download: mídia em destaque, opções organizadas e ações no rodapé.
+    fn preview_modal(&self, link: &str, preview: &Preview, cx: &Context<Self>) -> Stateful<Div> {
+        let header = row()
+            .flex_shrink_0()
+            .px_5()
+            .pt_4()
+            .pb_3()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Confirmar download"),
+            )
+            .child(
+                icon_button("close-preview-x", "Fechar", IconName::Close.into(), 32.).on_click(
+                    cx.listener(|view, _, window, cx| {
+                        view.cancel_preview(window, cx);
+                    }),
+                ),
+            );
+
+        let footer = row()
+            .flex_shrink_0()
+            .justify_end()
+            .gap_3()
+            .px_5()
+            .py_4()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(
+                outline_button("cancel-preview", "Cancelar").on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.cancel_preview(window, cx);
+                    },
+                )),
+            )
+            .child(
+                primary("confirm-download", self.download_label(link), self.ready())
+                    .on_click(cx.listener(|view, _, window, cx| view.start_download(window, cx))),
+            );
+
+        div()
+            .id("preview-backdrop")
+            .track_focus(&self.preview_focus)
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_5()
+            .bg(Hsla::from(rgb(0x0000_0000)).opacity(0.65))
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.cancel_preview(window, cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        cx.stop_propagation();
+                        view.cancel_preview(window, cx);
+                    }
+                    "enter" => {
+                        cx.stop_propagation();
+                        view.start_download(window, cx);
+                    }
+                    _ => {}
+                }
+            }))
+            .child(
+                card()
+                    .id("preview-dialog")
+                    .w_full()
+                    .max_w(px(540.))
+                    .max_h_full()
+                    .gap_0()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(header)
+                    .child(self.preview_body(link, preview, cx))
+                    .child(footer),
+            )
     }
 
     /// Qualidade do vídeo: lista para escolher ("Perguntar") ou a fixada em Configurações.
     fn quality_section(&self, link: &str, preview: &Preview, cx: &Context<Self>) -> Div {
         let section = column().gap_2().child(eyebrow("Qualidade"));
         if self.format == Format::Audio {
-            return section.child(div().child("MP3, melhor áudio disponível"));
+            return section.child(muted("MP3 · Melhor áudio disponível"));
         }
         let default = self.default_quality();
         if default != DefaultQuality::Ask {
-            let text = match default.max_height() {
-                Some(height) => format!("Até {}, conforme Configurações", height_label(height)),
-                None => "Melhor disponível, conforme Configurações".into(),
+            let quality = match default.max_height() {
+                Some(height) => format!("Até {}", height_label(height)),
+                None => "Melhor disponível".into(),
             };
-            return section.child(div().child(text));
+            return section.child(
+                row()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(quality))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(OUTLINE))
+                            .child("· definido em Configurações"),
+                    ),
+            );
         }
         if matches!(preview, Preview::Loading) {
             return section
-                .children((0..3).map(|_| Skeleton::new().h(px(44.)).w_full().rounded_lg()))
+                .children((0..3).map(|_| Skeleton::new().h(px(40.)).w_full().rounded_lg()))
                 .child(muted("Buscando as resoluções disponíveis…"));
         }
         if matches!(preview, Preview::Failed(_)) {
-            return section.child(div().child("Melhor disponível"));
+            return section.child(muted("Melhor disponível"));
         }
         let Some(options) = self.qualities(Some(preview)) else {
             return section
@@ -835,11 +982,9 @@ impl Desktop {
             )
     }
 
-    fn list_toolbar(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
-        // Without a drawn title bar, the settings button lives at the end of this row.
-        let gear = (!client_title_bar(window)).then(|| settings_button(cx));
+    fn list_toolbar(&self, cx: &Context<Self>) -> Option<Div> {
         if !self.shows_filters() {
-            return gear.map(|gear| row().justify_end().px_5().pb_4().child(gear));
+            return None;
         }
         Some(
             row()
@@ -896,8 +1041,7 @@ impl Desktop {
                             .border_color(rgb(CONTROL_BORDER))
                             .tab_index(0),
                     ),
-                )
-                .children(gear),
+                ),
         )
     }
 
@@ -1850,6 +1994,12 @@ impl Render for Desktop {
             .when_some(feedback.cloned(), |layout, feedback| {
                 layout.child(notice_bar(feedback, cx))
             })
+            .when(self.page == Page::Downloads, |layout| {
+                let link = self.link(cx);
+                layout.when_some(self.preview_of(&link), |layout, preview| {
+                    layout.child(self.preview_modal(&link, preview, cx))
+                })
+            })
             .when_some(self.details.clone(), |layout, details| {
                 layout.child(self.details_modal(&details, cx))
             })
@@ -1857,11 +2007,12 @@ impl Render for Desktop {
 }
 
 fn client_title_bar(window: &Window) -> bool {
-    cfg!(target_os = "linux")
-        && matches!(
-            window.window_decorations(),
-            gpui_kit::Decorations::Client { .. }
-        )
+    cfg!(any(target_os = "windows", target_os = "macos"))
+        || (cfg!(target_os = "linux")
+            && matches!(
+                window.window_decorations(),
+                gpui_kit::Decorations::Client { .. }
+            ))
 }
 
 fn settings_button(cx: &Context<Desktop>) -> Button {
@@ -1902,13 +2053,6 @@ fn notice_bar(text: String, cx: &Context<Desktop>) -> Div {
                 cx.notify();
             })),
         )
-}
-
-fn short_name(format: Format) -> &'static str {
-    match format {
-        Format::Video => "Vídeo",
-        Format::Audio => "Áudio",
-    }
 }
 
 fn progress_bar(progress: u8) -> Div {
@@ -1968,8 +2112,24 @@ fn row_thumbnail(image: Option<Arc<RenderImage>>, duration: Option<f64>, dimmed:
     })
 }
 
-/// Miniatura 16:9 com a duração no canto. Sem imagem, um botão de play como espaço reservado.
-fn thumbnail(image: Option<Arc<RenderImage>>, duration: Option<f64>, width: f32) -> Div {
+/// Miniatura 16:9 com a duração no canto. Enquanto carrega usa skeleton; sem imagem,
+/// um botão de play como espaço reservado.
+fn thumbnail(
+    image: Option<Arc<RenderImage>>,
+    duration: Option<f64>,
+    width: f32,
+    loading: bool,
+) -> Div {
+    let height = width * 9. / 16.;
+    if loading {
+        return div()
+            .flex_shrink_0()
+            .w(px(width))
+            .h(px(height))
+            .rounded_md()
+            .overflow_hidden()
+            .child(Skeleton::new().size_full().rounded_md());
+    }
     let frame = div()
         .relative()
         .flex()
@@ -1977,15 +2137,15 @@ fn thumbnail(image: Option<Arc<RenderImage>>, duration: Option<f64>, width: f32)
         .justify_center()
         .flex_shrink_0()
         .w(px(width))
-        .h(px(width * 9. / 16.))
-        .rounded_lg()
+        .h(px(height))
+        .rounded_md()
         .overflow_hidden()
         .bg(Hsla::from(rgb(ACCENT)).opacity(0.12));
     let frame = match image {
         Some(image) => frame.child(img(image).size_full().object_fit(ObjectFit::Cover)),
         None => frame.child(
             Icon::new(IconName::Play)
-                .with_size(px(width / 6.))
+                .with_size(px((width / 5.5).max(20.)))
                 .text_color(rgb(MUTED)),
         ),
     };
@@ -1995,10 +2155,13 @@ fn thumbnail(image: Option<Arc<RenderImage>>, duration: Option<f64>, width: f32)
                 .absolute()
                 .right(px(6.))
                 .bottom(px(6.))
-                .px_1()
-                .rounded_sm()
-                .bg(Hsla::from(rgb(0x0000_0000)).opacity(0.75))
-                .text_xs()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(Hsla::from(rgb(0x0000_0000)).opacity(0.78))
+                .text_size(px(11.))
+                .line_height(relative(1.1))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(TEXT))
                 .child(duration),
         )

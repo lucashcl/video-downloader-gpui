@@ -16,10 +16,9 @@ use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds,
-    WindowOptions, px, rgb, size,
+    AnyWindowHandle, App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -65,6 +64,9 @@ fn open_main_window(
     quit_on_close: bool,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
+    let mut titlebar = TitleBar::title_bar_options();
+    titlebar.title = Some("Video Downloader".into());
+
     let mut options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -72,12 +74,9 @@ fn open_main_window(
             cx,
         ))),
         window_min_size: Some(size(px(620.), px(460.))),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Video Downloader".into()),
-            ..Default::default()
-        }),
+        titlebar: Some(titlebar),
         app_id: Some("dev.lucashcl.VideoDownloaderRust".into()),
-        ..Default::default()
+        ..TitleBar::window_options()
     };
 
     if cfg!(target_os = "linux") {
