@@ -1985,7 +1985,9 @@ impl Render for Desktop {
                         .text_color(rgb(TEXT))
                         .child(div().text_sm().child("Video Downloader"))
                         .when(self.page == Page::Downloads, |bar| {
-                            bar.child(div().pr_1().child(settings_button(cx)))
+                            // On Windows the bar's drag area would otherwise claim the
+                            // press as a caption drag, and the button would never click.
+                            bar.child(div().pr_1().occlude().child(settings_button(cx)))
                         }),
                 )
             })
