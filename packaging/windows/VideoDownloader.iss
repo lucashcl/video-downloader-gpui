@@ -1,9 +1,9 @@
 ; Inno Setup script para Video Downloader (Windows x64)
 ; Uso:
-;   iscc /DAppVersion=0.1.2 packaging\windows\VideoDownloader.iss
+;   iscc /DAppVersion=0.2.0 packaging\windows\VideoDownloader.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.2"
+  #define AppVersion "0.2.0"
 #endif
 
 #ifndef SourceExe
