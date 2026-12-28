@@ -42,6 +42,8 @@ pub struct Snapshot {
     pub preview: Option<(String, Preview)>,
     thumbnails: Arc<Thumbnails>,
     pub notice: Option<String>,
+    /// Identificador monotônico da última mensagem em `notice`.
+    pub notice_id: u64,
     /// Quantos pedidos de salvar configurações já foram processados.
     pub saves: u64,
     /// Erro do último salvamento, mostrado em Configurações.
@@ -59,8 +61,32 @@ impl Snapshot {
         }
     }
 
+    fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+        self.notice_id = self.notice_id.wrapping_add(1);
+    }
+
     pub fn thumbnail(&self, url: Option<&str>) -> Option<Arc<RenderImage>> {
         self.thumbnails.get(url?)?.clone()
+    }
+
+    /// Imagens em `self` que deixaram de estar presentes (ou foram substituídas) em `next`.
+    pub fn removed_thumbnails(&self, next: &Self) -> Vec<Arc<RenderImage>> {
+        if Arc::ptr_eq(&self.thumbnails, &next.thumbnails) {
+            return Vec::new();
+        }
+        self.thumbnails
+            .iter()
+            .filter_map(|(url, image)| {
+                let image = image.as_ref()?;
+                let kept = next
+                    .thumbnails
+                    .get(url)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|other| Arc::ptr_eq(image, other));
+                (!kept).then(|| Arc::clone(image))
+            })
+            .collect()
     }
 }
 
@@ -118,7 +144,7 @@ impl Backend {
                     });
                 if let Err(error) = result {
                     state.send_modify(|snapshot| {
-                        snapshot.notice = Some(format!("{error:#}"));
+                        snapshot.set_notice(format!("{error:#}"));
                         snapshot.stopped = true;
                     });
                 }
@@ -157,7 +183,8 @@ struct Queue {
     preview_cancel: Option<oneshot::Sender<()>>,
     thumbnail_tasks: BTreeSet<String>,
     progress: mpsc::Sender<(i64, Update)>,
-    tasks: JoinSet<Event>,
+    download_tasks: JoinSet<Event>,
+    background_tasks: JoinSet<Event>,
     snapshot: Snapshot,
     tools_busy: bool,
     tools_progress: mpsc::Sender<String>,
@@ -183,7 +210,8 @@ async fn run(
         preview_cancel: None,
         thumbnail_tasks: BTreeSet::new(),
         progress,
-        tasks: JoinSet::new(),
+        download_tasks: JoinSet::new(),
+        background_tasks: JoinSet::new(),
         snapshot: Snapshot::new(settings),
         tools_busy: false,
         tools_progress,
@@ -205,7 +233,7 @@ async fn run(
                 let Some(request) = request else { break Ok(()); };
                 queue.snapshot.notice = None;
                 if let Err(error) = queue.request(request).await {
-                    queue.snapshot.notice = Some(format!("{error:#}"));
+                    queue.snapshot.set_notice(format!("{error:#}"));
                 }
             },
             Some((id, update)) = inbox.recv() => {
@@ -216,12 +244,19 @@ async fn run(
                 }
                 continue;
             },
-            Some(result) = queue.tasks.join_next() => {
+            Some(result) = queue.download_tasks.join_next() => {
                 // Apply the final title even if the task finished before the progress tick.
                 while let Ok((id, update)) = inbox.try_recv() {
                     queue.update_job(id, update);
                 }
                 if let Err(error) = result.context("Uma tarefa de download foi interrompida.")
+                    .and_then(|event| queue.finish(event))
+                {
+                    break Err(error.context("Não foi possível atualizar a fila."));
+                }
+            },
+            Some(result) = queue.background_tasks.join_next() => {
+                if let Err(error) = result.context("Uma tarefa em segundo plano foi interrompida.")
                     .and_then(|event| queue.finish(event))
                 {
                     break Err(error.context("Não foi possível atualizar a fila."));
@@ -246,33 +281,39 @@ async fn run(
             }
         }
         if let Err(error) = queue.start_pending() {
-            queue.snapshot.notice = Some(format!("Não foi possível iniciar a fila. {error:#}"));
+            queue
+                .snapshot
+                .set_notice(format!("Não foi possível iniciar a fila. {error:#}"));
         }
         queue.load_thumbnails();
         queue.publish(updates);
         dirty = false;
     };
 
-    for cancel in queue.running.values_mut().filter_map(Option::take) {
-        let _ = cancel.send(());
-    }
-    if let Some(cancel) = queue.preview_cancel.take() {
-        let _ = cancel.send(());
-    }
-    let mut result = result;
-    while let Some(event) = queue.tasks.join_next().await {
-        if let Ok(Event::Finished(id, download)) = event
-            && let Err(error) = queue.persist_result(id, download)
-            && result.is_ok()
-        {
-            result = Err(error);
-        }
-    }
-
-    result
+    queue.shutdown(result).await
 }
 
 impl Queue {
+    async fn shutdown(mut self, mut result: Result<()>) -> Result<()> {
+        for cancel in self.running.values_mut().filter_map(Option::take) {
+            let _ = cancel.send(());
+        }
+        if let Some(cancel) = self.preview_cancel.take() {
+            let _ = cancel.send(());
+        }
+        // Abort non-critical tasks (tools download, thumbnails, preview) so shutdown does not hang.
+        self.background_tasks.abort_all();
+        while let Some(event) = self.download_tasks.join_next().await {
+            if let Ok(Event::Finished(id, download)) = event
+                && let Err(error) = self.persist_result(id, download)
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
     fn publish(&mut self, updates: &watch::Sender<Snapshot>) {
         self.snapshot.active = self.jobs.values().cloned().collect();
         updates.send_replace(self.snapshot.clone());
@@ -294,24 +335,42 @@ impl Queue {
             .collect();
         let desired_set: BTreeSet<&str> = desired.iter().copied().collect();
 
+        let has_removals = self
+            .snapshot
+            .thumbnails
+            .keys()
+            .any(|url| !desired_set.contains(url.as_str()));
         let mut available_slots = 4usize.saturating_sub(self.thumbnail_tasks.len());
-        let thumbnails = Arc::make_mut(&mut self.snapshot.thumbnails);
-        thumbnails.retain(|url, _| desired_set.contains(url.as_str()));
+        let mut to_fetch = Vec::new();
         for url in desired {
             if available_slots == 0 {
                 break;
             }
-            if thumbnails.contains_key(url) || !self.thumbnail_tasks.insert(url.to_owned()) {
+            if self.snapshot.thumbnails.contains_key(url)
+                || self.thumbnail_tasks.contains(url)
+                || to_fetch.iter().any(|queued: &String| queued == url)
+            {
                 continue;
             }
-            thumbnails.insert(url.to_owned(), None);
-            let url = url.to_owned();
+            to_fetch.push(url.to_owned());
+            available_slots -= 1;
+        }
+        if !has_removals && to_fetch.is_empty() {
+            return;
+        }
+
+        let thumbnails = Arc::make_mut(&mut self.snapshot.thumbnails);
+        if has_removals {
+            thumbnails.retain(|url, _| desired_set.contains(url.as_str()));
+        }
+        for url in to_fetch {
+            self.thumbnail_tasks.insert(url.clone());
+            thumbnails.insert(url.clone(), None);
             let http = self.http.clone();
-            self.tasks.spawn(async move {
+            self.background_tasks.spawn(async move {
                 let image = crate::thumbnail::load(&http, &url).await.ok();
                 Event::Thumbnail(url, image)
             });
-            available_slots -= 1;
         }
     }
 
@@ -368,7 +427,7 @@ impl Queue {
                 let removed = self.store.clear_history()?;
                 self.snapshot.limit = PAGE_SIZE;
                 self.load_history()?;
-                self.snapshot.notice = Some(match removed {
+                self.snapshot.set_notice(match removed {
                     0 => "O histórico já estava vazio.".into(),
                     1 => "1 registro removido do histórico.".into(),
                     _ => format!("{removed} registros removidos do histórico."),
@@ -408,7 +467,7 @@ impl Queue {
         self.tools_busy = true;
         self.snapshot.tools.busy = Some("Verificando ferramentas…".into());
         let progress = self.tools_progress.clone();
-        self.tasks.spawn(async move {
+        self.background_tasks.spawn(async move {
             Event::Tools(
                 tools::run(job, |text| {
                     let _ = progress.try_send(text);
@@ -541,7 +600,7 @@ impl Queue {
             self.running.insert(job.id, Some(cancel));
             let progress = self.progress.clone();
             let concurrent_fragments = self.settings.concurrent_fragments;
-            self.tasks.spawn(async move {
+            self.download_tasks.spawn(async move {
                 let result = media::download(
                     &job,
                     concurrent_fragments,
@@ -584,7 +643,7 @@ impl Queue {
             let (cancel, cancelled) = oneshot::channel();
             self.preview_cancel = Some(cancel);
             let http = self.http.clone();
-            self.tasks.spawn(async move {
+            self.background_tasks.spawn(async move {
                 let info = media::metadata(&http, &url, formats, cancelled).await;
                 Event::Preview(raw, url.into(), info)
             });
@@ -663,8 +722,8 @@ impl Queue {
                             }
                         }
                         if let Err(error) = self.store.save_metadata(&url, &info) {
-                            self.snapshot.notice =
-                                Some(format!("Não foi possível salvar o cache. {error:#}"));
+                            self.snapshot
+                                .set_notice(format!("Não foi possível salvar o cache. {error:#}"));
                         }
                         if info.thumbnail_url.is_some()
                             && self
@@ -741,5 +800,60 @@ impl Queue {
         }
         self.store.remove(id)?;
         self.load_history()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_id_increments_even_for_identical_messages() {
+        let mut snapshot = Snapshot::default();
+        assert_eq!(snapshot.notice_id, 0);
+
+        snapshot.set_notice("A fila está cheia.");
+        let first_id = snapshot.notice_id;
+        assert_eq!(snapshot.notice.as_deref(), Some("A fila está cheia."));
+        assert_ne!(first_id, 0);
+
+        snapshot.set_notice("A fila está cheia.");
+        assert_ne!(snapshot.notice_id, first_id);
+    }
+
+    #[test]
+    fn removed_thumbnails_fast_paths_shared_arc_and_detects_evictions() {
+        let frame = image::Frame::new(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([0, 0, 0, 255]),
+        ));
+        let kept = Arc::new(RenderImage::new(vec![frame.clone()]));
+        let evicted = Arc::new(RenderImage::new(vec![frame]));
+
+        let mut prev = Snapshot::default();
+        {
+            let map = Arc::make_mut(&mut prev.thumbnails);
+            map.insert(
+                "https://example.org/kept.jpg".into(),
+                Some(Arc::clone(&kept)),
+            );
+            map.insert(
+                "https://example.org/evicted.jpg".into(),
+                Some(Arc::clone(&evicted)),
+            );
+            map.insert("https://example.org/loading.jpg".into(), None);
+        }
+
+        // Identical Arc pointer -> O(1) empty result.
+        let same = prev.clone();
+        assert!(prev.removed_thumbnails(&same).is_empty());
+
+        // Dropping one entry returns only the evicted image.
+        let mut next = prev.clone();
+        Arc::make_mut(&mut next.thumbnails).remove("https://example.org/evicted.jpg");
+        let removed = prev.removed_thumbnails(&next);
+        assert_eq!(removed.len(), 1);
+        assert!(Arc::ptr_eq(&removed[0], &evicted));
     }
 }

@@ -2,42 +2,31 @@ use std::borrow::Cow;
 
 use gpui_kit::{AssetSource, Result, SharedString};
 
-const ICONS: &[(&str, &[u8])] = &[
-    ("lucide/download", include_bytes!("../assets/download.svg")),
-    (
-        "lucide/rotate-ccw",
-        include_bytes!("../assets/rotate-ccw.svg"),
-    ),
-    ("kmp/house", include_bytes!("../assets/house.svg")),
-    ("kmp/house-fill", include_bytes!("../assets/house-fill.svg")),
-    (
-        "kmp/history",
-        include_bytes!("../assets/ic_ph_clock_counter_clockwise.svg"),
-    ),
-    (
-        "kmp/history-fill",
-        include_bytes!("../assets/ic_ph_clock_counter_clockwise_fill.svg"),
-    ),
-    ("kmp/gear", include_bytes!("../assets/gear.svg")),
-    ("kmp/gear-fill", include_bytes!("../assets/gear-fill.svg")),
-    ("kmp/clipboard", include_bytes!("../assets/clipboard.svg")),
-    ("kmp/folder", include_bytes!("../assets/folder.svg")),
-    (
-        "kmp/more",
-        include_bytes!("../assets/dots_three_vertical.svg"),
-    ),
-    (
-        "kmp/caret",
-        include_bytes!("../assets/ic_ph_caret_down.svg"),
-    ),
+const ICON_NAMES: &[&str] = &[
+    "lucide/rotate-ccw",
+    "kmp/gear",
+    "kmp/clipboard",
+    "kmp/folder",
+    "kmp/more",
 ];
+
+fn embedded_icon(path: &str) -> Option<&'static [u8]> {
+    match path {
+        "lucide/rotate-ccw" => Some(include_bytes!("../assets/rotate-ccw.svg")),
+        "kmp/gear" => Some(include_bytes!("../assets/gear.svg")),
+        "kmp/clipboard" => Some(include_bytes!("../assets/clipboard.svg")),
+        "kmp/folder" => Some(include_bytes!("../assets/folder.svg")),
+        "kmp/more" => Some(include_bytes!("../assets/dots_three_vertical.svg")),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if let Some((_, bytes)) = ICONS.iter().find(|(name, _)| *name == path) {
+        if let Some(bytes) = embedded_icon(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
         gpui_kit::assets::Assets.load(path)
@@ -46,10 +35,10 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut assets = gpui_kit::assets::Assets.list(path)?;
         assets.extend(
-            ICONS
+            ICON_NAMES
                 .iter()
-                .filter(|(name, _)| name.starts_with(path))
-                .map(|(name, _)| SharedString::from(*name)),
+                .filter(|name| name.starts_with(path))
+                .map(|name| SharedString::from(*name)),
         );
         Ok(assets)
     }

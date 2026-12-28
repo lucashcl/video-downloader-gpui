@@ -5,7 +5,9 @@
 //! o arquivo de checksums publicado na mesma release.
 
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(any(windows, test))]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -19,15 +21,20 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 const YT_DLP_RELEASE: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+#[cfg(windows)]
 const FFMPEG_RELEASE: &str = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest";
+#[cfg(windows)]
 const FFMPEG_ARCHIVE: &str = "ffmpeg-master-latest-win64-gpl.zip";
+#[cfg(windows)]
 const FFMPEG_CHECKSUMS: &str = "checksums.sha256";
 const YT_DLP_CHECKSUMS: &str = "SHA2-256SUMS";
 
 const RELEASE_LIMIT: usize = 4 * 1024 * 1024;
 const CHECKSUMS_LIMIT: usize = 256 * 1024;
 const YT_DLP_LIMIT: u64 = 128 * 1024 * 1024;
+#[cfg(windows)]
 const FFMPEG_ARCHIVE_LIMIT: u64 = 600 * 1024 * 1024;
+#[cfg(any(windows, test))]
 const FFMPEG_BINARY_LIMIT: u64 = 1024 * 1024 * 1024;
 
 const YT_DLP_ASSET: &str = if cfg!(windows) {
@@ -148,18 +155,24 @@ fn parse_ffmpeg_version(line: &str) -> Option<String> {
 pub async fn detect() -> ToolsStatus {
     let yt_dlp_path = managed("yt-dlp");
     let ffmpeg_path = managed("ffmpeg");
-    let yt_dlp = version_output(
-        yt_dlp_path.as_deref().unwrap_or(Path::new("yt-dlp")),
-        "--version",
-    )
-    .await
-    .filter(|version| !version.is_empty());
-    let ffmpeg = version_output(
-        ffmpeg_path.as_deref().unwrap_or(Path::new("ffmpeg")),
-        "-version",
-    )
-    .await
-    .and_then(|line| parse_ffmpeg_version(&line));
+    let (yt_dlp, ffmpeg) = tokio::join!(
+        async {
+            version_output(
+                yt_dlp_path.as_deref().unwrap_or(Path::new("yt-dlp")),
+                "--version",
+            )
+            .await
+            .filter(|version| !version.is_empty())
+        },
+        async {
+            version_output(
+                ffmpeg_path.as_deref().unwrap_or(Path::new("ffmpeg")),
+                "-version",
+            )
+            .await
+            .and_then(|line| parse_ffmpeg_version(&line))
+        },
+    );
     ToolsStatus {
         checked: true,
         yt_dlp: ToolInfo {
@@ -179,12 +192,24 @@ pub async fn detect() -> ToolsStatus {
 pub async fn run(job: Job, progress: impl Fn(String)) -> Outcome {
     let mut messages = Vec::new();
     let mut staged = false;
+    let mut changed = false;
     let mut status = detect().await;
-    if let Err(error) = work(job, &status, &progress, &mut messages, &mut staged).await {
+    if let Err(error) = work(
+        job,
+        &status,
+        &progress,
+        &mut messages,
+        &mut staged,
+        &mut changed,
+    )
+    .await
+    {
         messages.push(format!("{error:#}"));
     }
     let message = (!messages.is_empty()).then(|| messages.join(" "));
-    status = detect().await;
+    if changed {
+        status = detect().await;
+    }
     status.message = message;
     Outcome { status, staged }
 }
@@ -195,19 +220,34 @@ async fn work(
     progress: &impl Fn(String),
     messages: &mut Vec<String>,
     staged: &mut bool,
+    changed: &mut bool,
 ) -> Result<()> {
-    let client = client()?;
     match job {
         Job::Install => {
+            let need_yt_dlp = !status.yt_dlp.managed;
+            let need_ffmpeg = status.ffmpeg.version.is_none();
+            let http = (need_yt_dlp || (cfg!(windows) && need_ffmpeg))
+                .then(client)
+                .transpose()?;
             // Also used to switch from a system yt-dlp to the managed one, which can update.
-            if !status.yt_dlp.managed {
-                let tag = stage_yt_dlp(&client, progress).await?;
+            if need_yt_dlp && let Some(client) = &http {
+                let tag = stage_yt_dlp(client, None, progress).await?;
                 apply_staged().context("Não foi possível instalar o yt-dlp.")?;
+                *changed = true;
                 messages.push(format!("yt-dlp {tag} instalado."));
             }
-            if status.ffmpeg.version.is_none() {
-                install_ffmpeg(&client, progress).await?;
-                messages.push("ffmpeg instalado.".into());
+            if need_ffmpeg {
+                #[cfg(windows)]
+                if let Some(client) = &http {
+                    install_ffmpeg(client, progress).await?;
+                    *changed = true;
+                    messages.push("ffmpeg instalado.".into());
+                }
+                #[cfg(not(windows))]
+                bail!(
+                    "A instalação automática do ffmpeg só está disponível no Windows. Instale-o \
+                     pelo gerenciador de pacotes."
+                );
             }
         }
         Job::Detect { auto_update: false } => {}
@@ -225,10 +265,11 @@ async fn work(
                 }
                 return Ok(());
             }
+            let client = client()?;
             progress("Verificando atualizações do yt-dlp…".into());
             let release = latest_release(&client, YT_DLP_RELEASE).await?;
             if is_newer(&release.tag_name, current) {
-                let tag = stage_yt_dlp(&client, progress).await?;
+                let tag = stage_yt_dlp(&client, Some(&release), progress).await?;
                 *staged = true;
                 messages.push(format!("yt-dlp {tag} baixado."));
             } else if job == Job::CheckNow {
@@ -325,10 +366,20 @@ async fn fetch(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
 }
 
 /// Baixa o `yt-dlp` mais recente para `yt-dlp.new`, já verificado. Retorna a versão.
-async fn stage_yt_dlp(client: &Client, progress: &impl Fn(String)) -> Result<String> {
+async fn stage_yt_dlp(
+    client: &Client,
+    release: Option<&Release>,
+    progress: &impl Fn(String),
+) -> Result<String> {
     let dir = bin_dir().context("Pasta de dados indisponível.")?;
     tokio::fs::create_dir_all(dir).await?;
-    let release = latest_release(client, YT_DLP_RELEASE).await?;
+    let fetched;
+    let release = if let Some(release) = release {
+        release
+    } else {
+        fetched = latest_release(client, YT_DLP_RELEASE).await?;
+        &fetched
+    };
     let sums = fetch(
         client,
         release.asset(YT_DLP_CHECKSUMS)?.as_str(),
@@ -352,15 +403,11 @@ async fn stage_yt_dlp(client: &Client, progress: &impl Fn(String)) -> Result<Str
         use std::os::unix::fs::PermissionsExt;
         tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).await?;
     }
-    Ok(release.tag_name)
+    Ok(release.tag_name.clone())
 }
 
+#[cfg(windows)]
 async fn install_ffmpeg(client: &Client, progress: &impl Fn(String)) -> Result<()> {
-    ensure!(
-        cfg!(windows),
-        "A instalação automática do ffmpeg só está disponível no Windows. Instale-o pelo \
-         gerenciador de pacotes."
-    );
     let dir = bin_dir().context("Pasta de dados indisponível.")?;
     tokio::fs::create_dir_all(dir).await?;
     let release = latest_release(client, FFMPEG_RELEASE).await?;
@@ -396,6 +443,7 @@ async fn install_ffmpeg(client: &Client, progress: &impl Fn(String)) -> Result<(
 }
 
 /// Extrai `ffmpeg` e `ffprobe` de `<raiz>/bin/` do zip para `dir`, de forma atômica por arquivo.
+#[cfg(any(windows, test))]
 fn extract_ffmpeg(archive: &Path, dir: &Path, wanted: &[String]) -> Result<()> {
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)
         .context("Arquivo do ffmpeg inválido.")?;
@@ -432,6 +480,9 @@ fn extract_ffmpeg(archive: &Path, dir: &Path, wanted: &[String]) -> Result<()> {
         std::fs::rename(&part, &target)
             .with_context(|| format!("Não foi possível gravar {name}."))?;
         found += 1;
+        if found == wanted.len() {
+            break;
+        }
     }
     ensure!(found == wanted.len(), "O pacote do ffmpeg está incompleto.");
     Ok(())

@@ -1,5 +1,6 @@
 #[cfg(windows)]
 fn main() -> std::io::Result<()> {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=packaging/windows/video-downloader.ico");
 
     if std::env::var_os("CARGO_CFG_TARGET_OS").as_deref() != Some(std::ffi::OsStr::new("windows")) {
@@ -19,4 +20,6 @@ fn main() -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn main() {}
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+}

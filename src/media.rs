@@ -336,7 +336,7 @@ pub async fn checked_output(
         "O caminho não aponta para um arquivo regular."
     );
     let path = tokio::fs::canonicalize(path).await?;
-    let suffix = format!("-R{id}].{}", format.label().to_ascii_lowercase());
+    let suffix = format!("-R{id}].{}", format.extension());
     ensure!(
         path.parent() == Some(folder.as_path())
             && path

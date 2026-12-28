@@ -175,6 +175,15 @@ impl Format {
             Self::Audio => "MP3",
         }
     }
+
+    /// Extensão esperada do arquivo final no sistema de arquivos.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Video => "mp4",
+            Self::Audio => "mp3",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -548,5 +557,11 @@ mod tests {
         ] {
             assert!(video_url(url).is_err());
         }
+    }
+
+    #[test]
+    fn format_extension_matches_expected_containers() {
+        assert_eq!(Format::Video.extension(), "mp4");
+        assert_eq!(Format::Audio.extension(), "mp3");
     }
 }

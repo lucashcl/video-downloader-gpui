@@ -95,6 +95,12 @@ pub struct Desktop {
     settings_scroll: ScrollHandle,
     /// Consulta de metadados agendada após uma pausa na digitação.
     preview_task: Option<Task<()>>,
+    /// Consulta de busca agendada após uma pausa na digitação.
+    search_task: Option<Task<()>>,
+    /// Limite do snapshot para o qual um `LoadMore` já foi enviado.
+    loading_more_limit: Option<usize>,
+    /// Configurações salvas otimistamente até o worker avançar `snapshot.saves`.
+    pending_settings: Option<(u64, Settings)>,
     folder: Entity<InputState>,
     parallel: Entity<InputState>,
     /// Erro de validação do campo de conexões, mostrado abaixo dele.
@@ -102,7 +108,7 @@ pub struct Desktop {
     requests: mpsc::Sender<Request>,
     snapshot: Snapshot,
     feedback: Option<String>,
-    dismissed_notice: Option<String>,
+    dismissed_notice: Option<u64>,
     details: Option<DownloadDetails>,
     details_focus: FocusHandle,
     preview_focus: FocusHandle,
@@ -148,8 +154,27 @@ impl Desktop {
                     if snapshot.notice.is_none() {
                         view.dismissed_notice = None;
                     }
+                    if view
+                        .pending_settings
+                        .as_ref()
+                        .is_some_and(|(saves, _)| *saves != snapshot.saves)
+                    {
+                        view.pending_settings = None;
+                    }
+                    if !snapshot.more
+                        || snapshot.filter != view.snapshot.filter
+                        || snapshot.query != view.snapshot.query
+                        || view
+                            .loading_more_limit
+                            .is_some_and(|limit| snapshot.limit != limit)
+                    {
+                        view.loading_more_limit = None;
+                    }
                     if snapshot.saves != view.snapshot.saves {
                         view.saved(snapshot.save_error.clone(), window, cx);
+                    }
+                    for image in view.snapshot.removed_thumbnails(&snapshot) {
+                        let _ = window.drop_image(image);
                     }
                     let link = view.link(cx);
                     let was_previewing =
@@ -180,6 +205,9 @@ impl Desktop {
             list_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             preview_task: None,
+            search_task: None,
+            loading_more_limit: None,
+            pending_settings: None,
             folder,
             parallel,
             parallel_error: None,
@@ -217,14 +245,33 @@ impl Desktop {
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 },
             ),
-            cx.subscribe_in(search, window, |view, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let query = input.read(cx).value().to_string();
-                    if query != view.snapshot.query {
-                        view.send(Request::Filter(view.filter, query), cx);
+            cx.subscribe_in(
+                search,
+                window,
+                |view, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let query = input.read(cx).value().to_string();
+                        if query == view.snapshot.query {
+                            view.search_task = None;
+                        } else if query.is_empty() {
+                            view.search_task = None;
+                            view.send(Request::Filter(view.filter, query), cx);
+                        } else {
+                            view.search_task = Some(cx.spawn_in(window, async move |view, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(180))
+                                    .await;
+                                let _ = view.update(cx, |view, cx| {
+                                    let current = view.search.read(cx).value().to_string();
+                                    if current == query && current != view.snapshot.query {
+                                        view.send(Request::Filter(view.filter, query), cx);
+                                    }
+                                });
+                            }));
+                        }
                     }
-                }
-            }),
+                },
+            ),
             cx.subscribe_in(folder, window, |view, _, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                     view.save_folder(cx);
@@ -246,7 +293,9 @@ impl Desktop {
     }
 
     fn send(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
-        self.snapshot.notice = None;
+        if self.snapshot.notice.is_some() {
+            self.dismissed_notice = Some(self.snapshot.notice_id);
+        }
         self.feedback = match self.requests.try_send(request) {
             Ok(()) => None,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -286,6 +335,7 @@ impl Desktop {
         let mut query = self.snapshot.query.clone();
         if hidden && !query.is_empty() {
             query.clear();
+            self.search_task = None;
             self.search
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
@@ -294,12 +344,20 @@ impl Desktop {
             .or_all(self.count(Filter::All), self.count(self.filter));
         if filter != self.snapshot.filter || query != self.snapshot.query {
             self.filter = filter;
+            self.search_task = None;
             self.send(Request::Filter(filter, query), cx);
         }
     }
 
+    fn current_settings(&self) -> Option<&Settings> {
+        self.pending_settings
+            .as_ref()
+            .map(|(_, settings)| settings)
+            .or(self.snapshot.settings.as_ref())
+    }
+
     fn ready(&self) -> bool {
-        !self.snapshot.stopped && self.snapshot.settings.is_some()
+        !self.snapshot.stopped && self.current_settings().is_some()
     }
 
     fn link(&self, cx: &App) -> String {
@@ -339,9 +397,7 @@ impl Desktop {
     }
 
     fn default_quality(&self) -> DefaultQuality {
-        self.snapshot
-            .settings
-            .as_ref()
+        self.current_settings()
             .map_or(DefaultQuality::Ask, |settings| settings.default_quality)
     }
 
@@ -419,14 +475,14 @@ impl Desktop {
 
     /// Salva uma alteração nas configurações, se ela mudar algo.
     fn update_settings(&mut self, change: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
-        let Some(current) = self.snapshot.settings.clone() else {
+        let Some(current) = self.current_settings().cloned() else {
             return;
         };
         let mut settings = current.clone();
         change(&mut settings);
         if settings != current && self.send(Request::SaveSettings(settings.clone()), cx) {
             // Show the new value at once; the worker confirms it or reports an error.
-            self.snapshot.settings = Some(settings);
+            self.pending_settings = Some((self.snapshot.saves, settings));
         }
     }
 
@@ -726,9 +782,7 @@ impl Desktop {
 
     fn preview_folder_row(&self) -> Stateful<Div> {
         let folder = self
-            .snapshot
-            .settings
-            .as_ref()
+            .current_settings()
             .map(|settings| settings.output_folder.to_string_lossy().into_owned())
             .unwrap_or_default();
         let folder_tip = SharedString::from(folder.clone());
@@ -1023,7 +1077,8 @@ impl Desktop {
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if view.filter != filter {
                                 view.filter = filter;
-                                let query = view.snapshot.query.clone();
+                                view.search_task = None;
+                                let query = view.search.read(cx).value().to_string();
                                 view.send(Request::Filter(filter, query), cx);
                             }
                         }))
@@ -1074,6 +1129,7 @@ impl Desktop {
                             .tab_index(0)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.filter = Filter::All;
+                                view.search_task = None;
                                 view.search.update(cx, |input, cx| {
                                     input.set_value("", window, cx);
                                 });
@@ -1154,9 +1210,12 @@ impl Desktop {
     fn load_more_near_end(&mut self, cx: &mut Context<Self>) {
         let scrolled = -self.list_scroll.offset().y;
         let end = self.list_scroll.max_offset().y;
-        if self.snapshot.more && end > px(0.) && scrolled >= end - px(240.) {
-            // Asked once: `more` comes back true with the next snapshot if there is more.
-            self.snapshot.more = false;
+        if self.snapshot.more
+            && self.loading_more_limit != Some(self.snapshot.limit)
+            && end > px(0.)
+            && scrolled >= end - px(240.)
+        {
+            self.loading_more_limit = Some(self.snapshot.limit);
             self.send(Request::LoadMore, cx);
         }
     }
@@ -1408,27 +1467,23 @@ impl Desktop {
                     })),
             )
         };
-        actions.child(self.more_menu(item, completed, row_group, row_focused, cx))
+        actions.child(self.more_menu(item.id, completed, row_group, row_focused, cx))
     }
 
-    fn more_menu(
-        &self,
-        item: &Download,
-        completed: bool,
-        row_group: SharedString,
-        row_focused: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let id = item.id;
-        let view = cx.weak_entity();
-        let url = item.url.clone();
-        let choice = Choice {
-            format: item.format,
-            max_height: item.max_height,
-            subtitles: item.subtitles,
-        };
-        let details = DownloadDetails {
-            title: SharedString::from(item.title.as_deref().unwrap_or(&item.url)),
+    fn find_download(&self, id: i64) -> Option<&Download> {
+        self.snapshot
+            .history
+            .iter()
+            .chain(self.snapshot.active.iter())
+            .find(|item| item.id == id)
+    }
+
+    fn details_for(&self, item: &Download) -> DownloadDetails {
+        DownloadDetails {
+            title: item
+                .title
+                .clone()
+                .map_or_else(|| SharedString::from(item.url.clone()), SharedString::from),
             url: item.url.clone(),
             format: item.format.name(),
             resolution: (item.format == Format::Video)
@@ -1442,7 +1497,18 @@ impl Desktop {
                 .finished_at
                 .or(item.created_at)
                 .map(|ts| format::date_time(ts, self.snapshot.utc_offset)),
-        };
+        }
+    }
+
+    fn more_menu(
+        &self,
+        id: i64,
+        completed: bool,
+        row_group: SharedString,
+        row_focused: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let view = cx.weak_entity();
 
         row_icon_button(
             SharedString::from(format!("actions-{id}")),
@@ -1454,32 +1520,44 @@ impl Desktop {
         .inactive(!self.ready())
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
             let show_details = view.clone();
-            let details_data = details.clone();
             let copy = view.clone();
-            let copy_url = url.clone();
             let redownload = view.clone();
-            let redownload_url = url.clone();
             let remove = view.clone();
 
             let menu = menu
                 .item(
                     PopupMenuItem::new("Detalhes").on_click(move |_, window, cx| {
                         let _ = show_details.update(cx, |view, cx| {
-                            view.details = Some(details_data.clone());
-                            view.details_focus.focus(window, cx);
-                            cx.notify();
+                            if let Some(item) = view.find_download(id) {
+                                view.details = Some(view.details_for(item));
+                                view.details_focus.focus(window, cx);
+                                cx.notify();
+                            }
                         });
                     }),
                 )
                 .item(PopupMenuItem::new("Copiar link").on_click(move |_, _, cx| {
                     let _ = copy.update(cx, |view, cx| {
-                        view.copy_link(copy_url.clone(), cx);
+                        if let Some(url) = view.find_download(id).map(|item| item.url.clone()) {
+                            view.copy_link(url, cx);
+                        }
                     });
                 }))
                 .item(
                     PopupMenuItem::new("Baixar de novo").on_click(move |_, _, cx| {
                         let _ = redownload.update(cx, |view, cx| {
-                            view.redownload(id, redownload_url.clone(), choice, completed, cx);
+                            if let Some((url, choice)) = view.find_download(id).map(|item| {
+                                (
+                                    item.url.clone(),
+                                    Choice {
+                                        format: item.format,
+                                        max_height: item.max_height,
+                                        subtitles: item.subtitles,
+                                    },
+                                )
+                            }) {
+                                view.redownload(id, url, choice, completed, cx);
+                            }
                         });
                     }),
                 )
@@ -1764,9 +1842,7 @@ impl Desktop {
 
     fn default_format_card(&self, cx: &Context<Self>) -> Div {
         let default_format = self
-            .snapshot
-            .settings
-            .as_ref()
+            .current_settings()
             .map_or(Format::Video, |settings| settings.default_format);
         settings_card("Formato padrão").child(segmented([Format::Video, Format::Audio].map(
             |format| {
@@ -1902,9 +1978,7 @@ impl Desktop {
                     Switch::new("auto-update")
                         .label("Atualizar o yt-dlp automaticamente")
                         .checked(
-                            self.snapshot
-                                .settings
-                                .as_ref()
+                            self.current_settings()
                                 .is_some_and(|settings| settings.auto_update),
                         )
                         .tab_index(0)
@@ -1968,7 +2042,7 @@ impl Render for Desktop {
             .snapshot
             .notice
             .as_ref()
-            .filter(|notice| self.dismissed_notice.as_ref() != Some(*notice)));
+            .filter(|_| self.dismissed_notice != Some(self.snapshot.notice_id)));
         column()
             .relative()
             .size_full()
@@ -2051,7 +2125,11 @@ fn notice_bar(text: String, cx: &Context<Desktop>) -> Div {
             )
             .on_click(cx.listener(|view, _, _, cx| {
                 view.feedback = None;
-                view.dismissed_notice = view.snapshot.notice.clone();
+                view.dismissed_notice = view
+                    .snapshot
+                    .notice
+                    .as_ref()
+                    .map(|_| view.snapshot.notice_id);
                 cx.notify();
             })),
         )

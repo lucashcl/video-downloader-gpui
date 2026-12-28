@@ -171,7 +171,7 @@ fn write_ipc_file(data_dir: &Path, ipc_path: &Path, port: u16, token: &str) -> R
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     writeln!(temp, "{port} {token}")?;
-    temp.as_file().sync_all()?;
+    temp.flush()?;
     temp.persist(ipc_path)
         .map_err(|error| error.error)
         .context("Não foi possível gravar o arquivo de ativação.")?;
