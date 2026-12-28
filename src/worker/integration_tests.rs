@@ -24,7 +24,7 @@ async fn downloads_mp4_and_mp3_with_a_real_yt_dlp_process() -> Result<()> {
     let accept = tokio::spawn(serve(server, fixture, blocked.clone(), requested.clone()));
 
     let (requests, pending) = mpsc::channel(8);
-    let (updates, mut snapshots) = watch::channel(Snapshot::default());
+    let (updates, mut snapshots) = watch::channel(Arc::new(Snapshot::default()));
     let (stop, shutdown) = oneshot::channel();
     let database = Store::open_at(&data, &config, folder.clone())?;
     let worker = tokio::spawn(async move { run(database, pending, &updates, shutdown, 1).await });
@@ -133,13 +133,16 @@ fn make_clip(fixture: &std::path::Path) -> Result<Arc<[u8]>> {
 }
 
 async fn wait_until(
-    snapshots: &mut watch::Receiver<Snapshot>,
+    snapshots: &mut watch::Receiver<Arc<Snapshot>>,
     predicate: impl Fn(&Snapshot) -> bool,
-) -> Result<Snapshot> {
-    let result = timeout(Duration::from_secs(30), snapshots.wait_for(predicate))
-        .await
-        .context("A fila não chegou ao estado esperado.")??;
-    Ok(result.clone())
+) -> Result<Arc<Snapshot>> {
+    let result = timeout(
+        Duration::from_secs(30),
+        snapshots.wait_for(|snapshot| predicate(snapshot)),
+    )
+    .await
+    .context("A fila não chegou ao estado esperado.")??;
+    Ok(Arc::clone(&result))
 }
 
 async fn serve(

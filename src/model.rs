@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
@@ -270,12 +270,29 @@ pub fn normalize_query(query: &str) -> String {
 /// Busca simples por título ou link usando uma consulta já normalizada por [`normalize_query`].
 #[must_use]
 pub fn matches_normalized_query(item: &Download, normalized: &str) -> bool {
-    normalized.is_empty()
-        || item.url.to_lowercase().contains(normalized)
+    if normalized.is_empty() {
+        return true;
+    }
+    if normalized.is_ascii() {
+        return contains_ascii_ignore_case(&item.url, normalized)
+            || item
+                .title
+                .as_deref()
+                .is_some_and(|title| contains_ascii_ignore_case(title, normalized));
+    }
+    item.url.to_lowercase().contains(normalized)
         || item
             .title
             .as_deref()
             .is_some_and(|title| title.to_lowercase().contains(normalized))
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Busca simples por título ou link, sem diferenciar maiúsculas.
@@ -289,12 +306,12 @@ pub fn matches_query(item: &Download, query: &str) -> bool {
 pub struct Download {
     #[serde(skip)]
     pub id: i64,
-    pub url: String,
+    pub url: Arc<str>,
     pub format: Format,
-    pub folder: PathBuf,
+    pub folder: Arc<Path>,
     pub title: Option<Arc<str>>,
     #[serde(default)]
-    pub thumbnail_url: Option<String>,
+    pub thumbnail_url: Option<Arc<str>>,
     pub status: Status,
     #[serde(skip)]
     pub progress: u8,
@@ -337,16 +354,16 @@ pub fn now() -> i64 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Metadata {
     pub title: Arc<str>,
-    pub author: Option<String>,
+    pub author: Option<Arc<str>>,
     #[serde(default)]
-    pub thumbnail_url: Option<String>,
+    pub thumbnail_url: Option<Arc<str>>,
     /// Duração em segundos, quando a fonte informa (o oEmbed do `YouTube` não informa).
     #[serde(default)]
     pub duration: Option<f64>,
     /// Resoluções disponíveis, da maior para a menor. `None` quando a consulta não listou os
     /// formatos (oEmbed ou cache antigo).
     #[serde(default)]
-    pub qualities: Option<Vec<QualityOption>>,
+    pub qualities: Option<Arc<[QualityOption]>>,
     /// Altura do formato escolhido pelo `yt-dlp`, durante o download.
     #[serde(default)]
     pub height: Option<u32>,
@@ -359,13 +376,13 @@ pub enum Preview {
     Failed(String),
 }
 
-pub fn youtube_thumbnail(url: &str) -> Option<String> {
+pub fn youtube_thumbnail(url: &str) -> Option<Arc<str>> {
     let id = url.strip_prefix("https://www.youtube.com/watch?v=")?;
     (id.len() == 11
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
-    .then(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+    .then(|| Arc::from(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")))
 }
 
 /// Indica se vale consultar a prévia enquanto o usuário digita: um link válido com domínio
@@ -422,6 +439,14 @@ pub fn video_url(input: &str) -> Result<Url> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
         {
+            // Fast path: already canonical YouTube watch URL with no extra parameters/fragment.
+            if url
+                .as_str()
+                .strip_prefix("https://www.youtube.com/watch?v=")
+                == Some(id.as_str())
+            {
+                return Ok(url);
+            }
             Ok(Url::parse(&format!(
                 "https://www.youtube.com/watch?v={id}"
             ))?)
@@ -480,7 +505,7 @@ mod tests {
             id: 1,
             url: "https://example.org/clip".into(),
             format: Format::Video,
-            folder: PathBuf::from("/media"),
+            folder: Path::new("/media").into(),
             title: Some("Aula de Música".into()),
             thumbnail_url: None,
             status: Status::Failed("ERROR: falhou".into()),

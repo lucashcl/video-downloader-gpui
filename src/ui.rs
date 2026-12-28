@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +15,12 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Selectable, Sizable, Theme};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Div, Entity, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ObjectFit, ParentElement, PathPromptOptions, PromptButton, PromptLevel, Render, RenderImage,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Task, TextAlign, Window, div, img, px, relative, rgb,
+    Anchor, AnyElement, App, AppContext, ClipboardItem, Context, Div, ElementId, Entity,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    ListAlignment, ListScrollEvent, ListState, MouseButton, ObjectFit, ParentElement,
+    PathPromptOptions, PromptButton, PromptLevel, Render, RenderImage, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, TextAlign,
+    Window, div, img, list, px, relative, rgb,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -75,11 +77,20 @@ enum Page {
 #[derive(Clone)]
 struct DownloadDetails {
     title: SharedString,
-    url: String,
+    url: Arc<str>,
     format: &'static str,
     resolution: Option<String>,
     size: Option<String>,
     date_time: Option<String>,
+}
+
+/// Entrada virtualizada da lista de downloads, recalculada apenas quando o snapshot ou filtro muda.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListEntry {
+    Header(format::DayGroup, bool),
+    Active(usize, i64),
+    History(usize, i64),
+    LoadMore,
 }
 
 pub struct Desktop {
@@ -90,8 +101,11 @@ pub struct Desktop {
     subtitles: bool,
     filter: Filter,
     url: Entity<InputState>,
+    /// Resultado em cache de `video_url(&link).is_ok()`, atualizado quando o campo de URL muda.
+    link_valid: bool,
     search: Entity<InputState>,
-    list_scroll: ScrollHandle,
+    list_state: ListState,
+    list_entries: Vec<ListEntry>,
     settings_scroll: ScrollHandle,
     /// Consulta de metadados agendada após uma pausa na digitação.
     preview_task: Option<Task<()>>,
@@ -106,7 +120,7 @@ pub struct Desktop {
     /// Erro de validação do campo de conexões, mostrado abaixo dele.
     parallel_error: Option<String>,
     requests: mpsc::Sender<Request>,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
     feedback: Option<String>,
     dismissed_notice: Option<u64>,
     details: Option<DownloadDetails>,
@@ -122,7 +136,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(
         requests: mpsc::Sender<Request>,
-        mut updates: watch::Receiver<Snapshot>,
+        mut updates: watch::Receiver<Arc<Snapshot>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -131,62 +145,18 @@ impl Desktop {
         let folder = cx.new(|cx| InputState::new(window, cx));
         let parallel = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = Self::subscriptions(&url, &search, &folder, &parallel, window, cx);
+        let list_state = ListState::new(0, ListAlignment::Top, px(240.));
+        list_state.set_scroll_handler(cx.listener(|view, event: &ListScrollEvent, _, cx| {
+            if event.is_scrolled && event.visible_range.end + 4 >= event.count {
+                view.request_load_more(cx);
+            }
+        }));
 
         let task = cx.spawn_in(window, async move |view, cx| {
             loop {
-                let snapshot = updates.borrow_and_update().clone();
+                let snapshot = Arc::clone(&*updates.borrow_and_update());
                 let result = view.update_in(cx, |view, window, cx| {
-                    if view.snapshot.settings.is_none()
-                        && let Some(settings) = &snapshot.settings
-                    {
-                        view.folder.update(cx, |input, cx| {
-                            input.set_value(
-                                settings.output_folder.to_string_lossy().into_owned(),
-                                window,
-                                cx,
-                            );
-                        });
-                        view.parallel.update(cx, |input, cx| {
-                            input.set_value(settings.concurrent_fragments.to_string(), window, cx);
-                        });
-                        view.format = settings.default_format;
-                    }
-                    if snapshot.notice.is_none() {
-                        view.dismissed_notice = None;
-                    }
-                    if view
-                        .pending_settings
-                        .as_ref()
-                        .is_some_and(|(saves, _)| *saves != snapshot.saves)
-                    {
-                        view.pending_settings = None;
-                    }
-                    if !snapshot.more
-                        || snapshot.filter != view.snapshot.filter
-                        || snapshot.query != view.snapshot.query
-                        || view
-                            .loading_more_limit
-                            .is_some_and(|limit| snapshot.limit != limit)
-                    {
-                        view.loading_more_limit = None;
-                    }
-                    if snapshot.saves != view.snapshot.saves {
-                        view.saved(snapshot.save_error.clone(), window, cx);
-                    }
-                    for image in view.snapshot.removed_thumbnails(&snapshot) {
-                        let _ = window.drop_image(image);
-                    }
-                    let link = view.link(cx);
-                    let was_previewing =
-                        view.page == Page::Downloads && view.preview_of(&link).is_some();
-                    view.snapshot = snapshot;
-                    let is_previewing =
-                        view.page == Page::Downloads && view.preview_of(&link).is_some();
-                    if !was_previewing && is_previewing {
-                        view.preview_focus.focus(window, cx);
-                    }
-                    view.reset_empty_filter(window, cx);
-                    cx.notify();
+                    view.apply_snapshot(snapshot, window, cx);
                 });
                 if result.is_err() || updates.changed().await.is_err() {
                     break;
@@ -201,8 +171,10 @@ impl Desktop {
             subtitles: false,
             filter: Filter::All,
             url,
+            link_valid: false,
             search,
-            list_scroll: ScrollHandle::new(),
+            list_state,
+            list_entries: Vec::new(),
             settings_scroll: ScrollHandle::new(),
             preview_task: None,
             search_task: None,
@@ -212,7 +184,7 @@ impl Desktop {
             parallel,
             parallel_error: None,
             requests,
-            snapshot: Snapshot::default(),
+            snapshot: Arc::new(Snapshot::default()),
             feedback: None,
             dismissed_notice: None,
             details: None,
@@ -223,6 +195,65 @@ impl Desktop {
             _subscriptions: subscriptions,
             _updates: task,
         }
+    }
+
+    fn apply_snapshot(
+        &mut self,
+        snapshot: Arc<Snapshot>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let filter_or_query_changed =
+            snapshot.filter != self.snapshot.filter || snapshot.query != self.snapshot.query;
+        if self.snapshot.settings.is_none()
+            && let Some(settings) = &snapshot.settings
+        {
+            self.folder.update(cx, |input, cx| {
+                input.set_value(
+                    settings.output_folder.to_string_lossy().into_owned(),
+                    window,
+                    cx,
+                );
+            });
+            self.parallel.update(cx, |input, cx| {
+                input.set_value(settings.concurrent_fragments.to_string(), window, cx);
+            });
+            self.format = settings.default_format;
+        }
+        if snapshot.notice.is_none() {
+            self.dismissed_notice = None;
+        }
+        if self
+            .pending_settings
+            .as_ref()
+            .is_some_and(|(saves, _)| *saves != snapshot.saves)
+        {
+            self.pending_settings = None;
+        }
+        if !snapshot.more
+            || filter_or_query_changed
+            || self
+                .loading_more_limit
+                .is_some_and(|limit| snapshot.limit != limit)
+        {
+            self.loading_more_limit = None;
+        }
+        if snapshot.saves != self.snapshot.saves {
+            self.saved(snapshot.save_error.clone(), window, cx);
+        }
+        for image in self.snapshot.removed_thumbnails(&snapshot) {
+            let _ = window.drop_image(image);
+        }
+        let link = self.link(cx);
+        let was_previewing = self.page == Page::Downloads && self.preview_of(&link).is_some();
+        self.snapshot = snapshot;
+        self.rebuild_list_entries(filter_or_query_changed);
+        let is_previewing = self.page == Page::Downloads && self.preview_of(&link).is_some();
+        if !was_previewing && is_previewing {
+            self.preview_focus.focus(window, cx);
+        }
+        self.reset_empty_filter(window, cx);
+        cx.notify();
     }
 
     /// Link, busca e configurações. As configurações se salvam sozinhas: texto ao confirmar
@@ -345,6 +376,7 @@ impl Desktop {
         if filter != self.snapshot.filter || query != self.snapshot.query {
             self.filter = filter;
             self.search_task = None;
+            self.rebuild_list_entries(true);
             self.send(Request::Filter(filter, query), cx);
         }
     }
@@ -373,6 +405,7 @@ impl Desktop {
     /// Consulta título, miniatura e duração quando o campo tem um link completo.
     fn schedule_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let link = self.link(cx);
+        self.link_valid = video_url(&link).is_ok();
         let known = self
             .snapshot
             .preview
@@ -381,18 +414,19 @@ impl Desktop {
         if known && self.page == Page::Downloads {
             self.preview_focus.focus(window, cx);
         }
-        self.preview_task = (previewable(&link) && !known && self.ready()).then(|| {
-            cx.spawn_in(window, async move |view, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let _ = view.update(cx, |view, cx| {
-                    if view.link(cx) == link {
-                        view.send(Request::Preview(link), cx);
-                    }
-                });
-            })
-        });
+        self.preview_task =
+            (self.link_valid && previewable(&link) && !known && self.ready()).then(|| {
+                cx.spawn_in(window, async move |view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        if view.link(cx) == link {
+                            view.send(Request::Preview(link), cx);
+                        }
+                    });
+                })
+            });
         cx.notify();
     }
 
@@ -610,16 +644,15 @@ impl Desktop {
 
     // ── Downloads ────────────────────────────────────────────────────────────────────
 
-    fn downloads(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let link = self.link(cx);
+    fn downloads(&self, link: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         column()
             .flex_1()
             .min_h_0()
             .gap_0()
-            .child(self.link_entry(&link, window, cx))
+            .child(self.link_entry(link, window, cx))
             .children(self.missing_tools_alert(cx))
             .children(self.list_toolbar(cx))
-            .child(self.download_list(window, cx))
+            .child(self.download_list(cx))
     }
 
     fn link_entry(&self, link: &str, window: &Window, cx: &Context<Self>) -> Div {
@@ -664,12 +697,8 @@ impl Desktop {
             .p_5()
             .child(url_field)
             .child(
-                primary(
-                    "download",
-                    "Baixar",
-                    self.ready() && video_url(link).is_ok(),
-                )
-                .on_click(cx.listener(|view, _, window, cx| view.start_download(window, cx))),
+                primary("download", "Baixar", self.ready() && self.link_valid)
+                    .on_click(cx.listener(|view, _, window, cx| view.start_download(window, cx))),
             )
             .when(!client_title_bar(window), |row| {
                 row.child(
@@ -760,7 +789,7 @@ impl Desktop {
                         .text_color(rgb(ERROR))
                         .child("Não foi possível obter as informações."),
                 )
-                .child(muted(format::error_summary(error)))
+                .child(muted(shared_cow(format::error_summary(error))))
                 .child(
                     div()
                         .text_xs()
@@ -1078,6 +1107,7 @@ impl Desktop {
                             if view.filter != filter {
                                 view.filter = filter;
                                 view.search_task = None;
+                                view.rebuild_list_entries(true);
                                 let query = view.search.read(cx).value().to_string();
                                 view.send(Request::Filter(filter, query), cx);
                             }
@@ -1100,24 +1130,79 @@ impl Desktop {
         )
     }
 
-    fn download_list(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn rebuild_list_entries(&mut self, reset_scroll: bool) {
         let query = normalize_query(&self.snapshot.query);
-        let mut active: Vec<&Download> = self
+        let mut active: Vec<(usize, &Download)> = self
             .snapshot
             .active
             .iter()
-            .filter(|item| {
+            .enumerate()
+            .filter(|(_, item)| {
                 self.filter.accepts(&item.status) && matches_normalized_query(item, &query)
             })
             .collect();
-        active.sort_by_key(|item| std::cmp::Reverse((item.created_at, item.id)));
-        let history = &self.snapshot.history;
+        active.sort_by_key(|(_, item)| std::cmp::Reverse((item.created_at, item.id)));
 
-        if active.is_empty() && history.is_empty() {
+        let history = &self.snapshot.history;
+        let mut entries = Vec::with_capacity(active.len() + history.len() + 5);
+        if !active.is_empty() || !history.is_empty() {
+            let now = now();
+            let offset = self.snapshot.utc_offset;
+            let mut current = None;
+            let mut first_group = true;
+            // In-progress downloads are happening now, so they open the "Hoje" group.
+            for (index, item) in active {
+                let group = format::DayGroup::Today;
+                if current != Some(group) {
+                    current = Some(group);
+                    entries.push(ListEntry::Header(group, first_group));
+                    first_group = false;
+                }
+                entries.push(ListEntry::Active(index, item.id));
+            }
+            for (index, item) in history.iter().enumerate() {
+                let group = format::day_group(item.finished_at, now, offset);
+                if current != Some(group) {
+                    current = Some(group);
+                    entries.push(ListEntry::Header(group, first_group));
+                    first_group = false;
+                }
+                entries.push(ListEntry::History(index, item.id));
+            }
+            if self.snapshot.more {
+                entries.push(ListEntry::LoadMore);
+            }
+        }
+
+        if reset_scroll {
+            self.list_entries = entries;
+            self.list_state.reset(self.list_entries.len());
+        } else if entries != self.list_entries {
+            let old = &self.list_entries;
+            let prefix = old
+                .iter()
+                .zip(entries.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = old[prefix..]
+                .iter()
+                .rev()
+                .zip(entries[prefix..].iter().rev())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let old_end = old.len() - suffix;
+            let new_count = entries.len() - prefix - suffix;
+            self.list_entries = entries;
+            self.list_state.splice(prefix..old_end, new_count);
+        }
+    }
+
+    fn download_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.list_entries.is_empty() {
             if !self.ready() {
                 return div().flex_1().into_any_element();
             }
-            let filtered = self.filter != Filter::All || !query.is_empty();
+            let filtered = self.filter != Filter::All || !self.snapshot.query.trim().is_empty();
             let message = if filtered {
                 column()
                     .items_center()
@@ -1133,6 +1218,7 @@ impl Desktop {
                                 view.search.update(cx, |input, cx| {
                                     input.set_value("", window, cx);
                                 });
+                                view.rebuild_list_entries(true);
                                 view.send(Request::Filter(Filter::All, String::new()), cx);
                             })),
                     )
@@ -1159,62 +1245,65 @@ impl Desktop {
                 .into_any_element();
         }
 
-        let now = now();
-        let offset = self.snapshot.utc_offset;
         // 10 px outer padding + 10 px row padding = 20 px, aligning thumbnails with the toolbar.
-        let mut list = column().px(px(10.)).pb_8().gap_1();
-        let mut current = None;
-        let mut first_group = true;
-        // In-progress downloads are happening now, so they open the "Hoje" group.
-        let items = active
-            .into_iter()
-            .map(|item| (format::DayGroup::Today, item))
-            .chain(
-                history
-                    .iter()
-                    .map(|item| (format::day_group(item.finished_at, now, offset), item)),
-            );
-        for (group, item) in items {
-            if current != Some(group) {
-                current = Some(group);
-                list = list.child(group_header(group.label(), first_group));
-                first_group = false;
+        list(
+            self.list_state.clone(),
+            cx.processor(|view, index, window, cx| view.render_list_entry(index, window, cx)),
+        )
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .px(px(10.))
+        .pb_8()
+        .into_any_element()
+    }
+
+    fn render_list_entry(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(&entry) = self.list_entries.get(index) else {
+            return div().into_any_element();
+        };
+        let content = match entry {
+            ListEntry::Header(group, first) => {
+                group_header(group.label(), first).into_any_element()
             }
-            list = list.child(self.download_row(item, now, window, cx));
-        }
-        if self.snapshot.more {
-            list = list.child(
-                row().justify_center().pt_2().child(
+            ListEntry::Active(idx, _) => self.snapshot.active.get(idx).map_or_else(
+                || div().into_any_element(),
+                |item| {
+                    self.download_row(item, now(), window, cx)
+                        .into_any_element()
+                },
+            ),
+            ListEntry::History(idx, _) => self.snapshot.history.get(idx).map_or_else(
+                || div().into_any_element(),
+                |item| {
+                    self.download_row(item, now(), window, cx)
+                        .into_any_element()
+                },
+            ),
+            ListEntry::LoadMore => row()
+                .justify_center()
+                .pt_2()
+                .child(
                     Button::new("load-more")
                         .outline()
                         .label("Carregar mais")
                         .tab_index(0)
                         .on_click(cx.listener(|view, _, _, cx| {
-                            view.send(Request::LoadMore, cx);
+                            view.request_load_more(cx);
                         })),
-                ),
-            );
-        }
-        div()
-            .id("downloads-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
-            // Load the next block when the end of the list comes into view.
-            .on_scroll(cx.listener(|view, _, _, cx| view.load_more_near_end(cx)))
-            .child(list)
-            .into_any_element()
+                )
+                .into_any_element(),
+        };
+        div().w_full().pb_1().child(content).into_any_element()
     }
 
-    fn load_more_near_end(&mut self, cx: &mut Context<Self>) {
-        let scrolled = -self.list_scroll.offset().y;
-        let end = self.list_scroll.max_offset().y;
-        if self.snapshot.more
-            && self.loading_more_limit != Some(self.snapshot.limit)
-            && end > px(0.)
-            && scrolled >= end - px(240.)
-        {
+    fn request_load_more(&mut self, cx: &mut Context<Self>) {
+        if self.snapshot.more && self.loading_more_limit != Some(self.snapshot.limit) {
             self.loading_more_limit = Some(self.snapshot.limit);
             self.send(Request::LoadMore, cx);
         }
@@ -1228,17 +1317,19 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let id = item.id;
+        let id_u64 = id.cast_unsigned();
         let missing =
             matches!(item.status, Status::Completed(_)) && item.file == FileState::Missing;
-        let title = SharedString::from(item.title.as_deref().unwrap_or(&item.url));
+        let title = item.title.clone().map_or_else(
+            || SharedString::from(Arc::clone(&item.url)),
+            SharedString::from,
+        );
         let row_group = SharedString::from(format!("download-row-{id}"));
 
         let row_focus = window
-            .use_keyed_state(
-                SharedString::from(format!("download-row-focus-{id}")),
-                cx,
-                |_, cx| cx.focus_handle(),
-            )
+            .use_keyed_state(("download-row-focus", id_u64), cx, |_, cx| {
+                cx.focus_handle()
+            })
             .read(cx)
             .clone();
         let row_focused = row_focus.contains_focused(window, cx);
@@ -1252,7 +1343,7 @@ impl Desktop {
         let actions = self.row_actions(item, missing, row_group.clone(), row_focused, cx);
 
         div()
-            .id(SharedString::from(format!("download-{id}")))
+            .id(("download", id_u64))
             .group(row_group)
             .track_focus(&row_focus)
             .flex()
@@ -1270,12 +1361,12 @@ impl Desktop {
     }
 
     fn row_body(&self, item: &Download, title: &SharedString, missing: bool, now: i64) -> Div {
-        let id = item.id;
+        let id_u64 = item.id.cast_unsigned();
         let title_tip = title.clone();
         // Long titles are cut with an ellipsis; the full title shows on hover.
         let body = column().gap_1().flex_1().min_w_0().child(
             div()
-                .id(SharedString::from(format!("title-{id}")))
+                .id(("title", id_u64))
                 .truncate()
                 .text_size(px(15.))
                 .font_weight(FontWeight::MEDIUM)
@@ -1308,16 +1399,18 @@ impl Desktop {
     }
 
     fn row_subtitle(&self, item: &Download, missing: bool, now: i64) -> AnyElement {
-        let id = item.id;
+        let id_u64 = item.id.cast_unsigned();
         let offset = self.snapshot.utc_offset;
         match &item.status {
             Status::Failed(error) => {
                 let reason = format::error_summary(error);
-                let mut tip_parts = vec![reason.clone()];
-                if let Some(finished) = item.finished_at {
-                    tip_parts.push(format::date_time(finished, offset));
-                }
-                let tip = SharedString::from(tip_parts.join(" · "));
+                let tip = match item.finished_at {
+                    Some(finished) => SharedString::from(format!(
+                        "{reason} · {}",
+                        format::date_time(finished, offset)
+                    )),
+                    None => shared_cow(reason.clone()),
+                };
                 row()
                     .gap_0()
                     .min_w_0()
@@ -1331,7 +1424,7 @@ impl Desktop {
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("error-{id}")))
+                            .id(("error", id_u64))
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -1343,7 +1436,7 @@ impl Desktop {
                     .into_any_element()
             }
             Status::Completed(_) if missing => div()
-                .id(SharedString::from(format!("meta-{id}")))
+                .id(("meta", id_u64))
                 .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(WARNING))
@@ -1373,7 +1466,7 @@ impl Desktop {
                 let tip =
                     (!tip_parts.is_empty()).then(|| SharedString::from(tip_parts.join(" · ")));
                 div()
-                    .id(SharedString::from(format!("meta-{id}")))
+                    .id(("meta", id_u64))
                     .text_sm()
                     .text_color(rgb(OUTLINE))
                     .truncate()
@@ -1389,7 +1482,7 @@ impl Desktop {
                     meta.push(format::when(finished, now, offset));
                 }
                 div()
-                    .id(SharedString::from(format!("meta-{id}")))
+                    .id(("meta", id_u64))
                     .text_sm()
                     .text_color(rgb(OUTLINE))
                     .truncate()
@@ -1412,13 +1505,14 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let id = item.id;
+        let id_u64 = id.cast_unsigned();
         let ready = self.ready();
         let actions = row().flex_shrink_0().gap_1();
 
         if item.status.is_active() {
             return actions.child(
                 row_icon_button(
-                    SharedString::from(format!("cancel-{id}")),
+                    ("cancel", id_u64),
                     "Cancelar download",
                     IconName::Close.into(),
                     row_group,
@@ -1435,7 +1529,7 @@ impl Desktop {
         let actions = if completed {
             actions.child(
                 row_icon_button(
-                    SharedString::from(format!("open-folder-{id}")),
+                    ("open-folder", id_u64),
                     "Mostrar na pasta",
                     app_icon("kmp/folder", 18.),
                     row_group.clone(),
@@ -1448,18 +1542,15 @@ impl Desktop {
             )
         } else if missing {
             actions.gap_2().child(
-                outline_button(
-                    SharedString::from(format!("redownload-{id}")),
-                    "Baixar de novo",
-                )
-                .inactive(!ready)
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.send(Request::Retry(id), cx);
-                })),
+                outline_button(("redownload", id_u64), "Baixar de novo")
+                    .inactive(!ready)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.send(Request::Retry(id), cx);
+                    })),
             )
         } else {
             actions.gap_2().child(
-                outline_button(SharedString::from(format!("retry-{id}")), "Tentar de novo")
+                outline_button(("retry", id_u64), "Tentar de novo")
                     .icon(app_icon("lucide/rotate-ccw", 16.))
                     .inactive(!ready)
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1480,11 +1571,11 @@ impl Desktop {
 
     fn details_for(&self, item: &Download) -> DownloadDetails {
         DownloadDetails {
-            title: item
-                .title
-                .clone()
-                .map_or_else(|| SharedString::from(item.url.clone()), SharedString::from),
-            url: item.url.clone(),
+            title: item.title.clone().map_or_else(
+                || SharedString::from(Arc::clone(&item.url)),
+                SharedString::from,
+            ),
+            url: Arc::clone(&item.url),
             format: item.format.name(),
             resolution: (item.format == Format::Video)
                 .then(|| item.height.map(height_label))
@@ -1511,7 +1602,7 @@ impl Desktop {
         let view = cx.weak_entity();
 
         row_icon_button(
-            SharedString::from(format!("actions-{id}")),
+            ("actions", id.cast_unsigned()),
             "Mais opções",
             app_icon("kmp/more", 18.),
             row_group,
@@ -1538,7 +1629,7 @@ impl Desktop {
                 )
                 .item(PopupMenuItem::new("Copiar link").on_click(move |_, _, cx| {
                     let _ = copy.update(cx, |view, cx| {
-                        if let Some(url) = view.find_download(id).map(|item| item.url.clone()) {
+                        if let Some(url) = view.find_download(id).map(|item| item.url.to_string()) {
                             view.copy_link(url, cx);
                         }
                     });
@@ -1548,7 +1639,7 @@ impl Desktop {
                         let _ = redownload.update(cx, |view, cx| {
                             if let Some((url, choice)) = view.find_download(id).map(|item| {
                                 (
-                                    item.url.clone(),
+                                    item.url.to_string(),
                                     Choice {
                                         format: item.format,
                                         max_height: item.max_height,
@@ -1600,7 +1691,7 @@ impl Desktop {
     }
 
     fn details_modal(&self, details: &DownloadDetails, cx: &Context<Self>) -> Stateful<Div> {
-        let copy_url = details.url.clone();
+        let copy_url = Arc::clone(&details.url);
 
         div()
             .id("details-backdrop")
@@ -1672,7 +1763,7 @@ impl Desktop {
                             div()
                                 .text_sm()
                                 .text_color(rgb(TEXT))
-                                .child(details.url.clone()),
+                                .child(SharedString::from(Arc::clone(&details.url))),
                         ),
                     )
                     .child(
@@ -1682,7 +1773,7 @@ impl Desktop {
                             .pt_1()
                             .child(outline_button("details-copy-link", "Copiar link").on_click(
                                 cx.listener(move |view, _, _, cx| {
-                                    view.copy_link(copy_url.clone(), cx);
+                                    view.copy_link(copy_url.to_string(), cx);
                                 }),
                             ))
                             .child(outline_button("details-close", "Fechar").on_click(
@@ -2034,8 +2125,11 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let link = (self.page == Page::Downloads).then(|| self.link(cx));
         let page = match self.page {
-            Page::Downloads => self.downloads(window, cx).into_any_element(),
+            Page::Downloads => self
+                .downloads(link.as_deref().unwrap_or_default(), window, cx)
+                .into_any_element(),
             Page::Settings => self.settings(window, cx).into_any_element(),
         };
         let feedback = self.feedback.as_ref().or(self
@@ -2070,15 +2164,21 @@ impl Render for Desktop {
             .when_some(feedback.cloned(), |layout, feedback| {
                 layout.child(notice_bar(feedback, cx))
             })
-            .when(self.page == Page::Downloads, |layout| {
-                let link = self.link(cx);
-                layout.when_some(self.preview_of(&link), |layout, preview| {
-                    layout.child(self.preview_modal(&link, preview, cx))
+            .when_some(link.as_deref(), |layout, link| {
+                layout.when_some(self.preview_of(link), |layout, preview| {
+                    layout.child(self.preview_modal(link, preview, cx))
                 })
             })
-            .when_some(self.details.clone(), |layout, details| {
-                layout.child(self.details_modal(&details, cx))
+            .when_some(self.details.as_ref(), |layout, details| {
+                layout.child(self.details_modal(details, cx))
             })
+    }
+}
+
+fn shared_cow(text: Cow<'static, str>) -> SharedString {
+    match text {
+        Cow::Borrowed(text) => SharedString::from(text),
+        Cow::Owned(text) => SharedString::from(text),
     }
 }
 
@@ -2413,7 +2513,7 @@ fn icon_button(id: &'static str, label: &'static str, icon: Icon, size: f32) -> 
 /// Botão de ícone sem borda das linhas de download: esmaecido em repouso (contraste > 5:1)
 /// e mais claro quando a linha está em hover ou foco.
 fn row_icon_button(
-    id: SharedString,
+    id: impl Into<ElementId>,
     label: &'static str,
     icon: Icon,
     row_group: SharedString,
@@ -2445,8 +2545,8 @@ fn square_button(id: &'static str, label: &'static str, icon: Icon) -> Button {
         .tab_index(0)
 }
 
-fn outline_button(id: impl Into<SharedString>, label: &'static str) -> Button {
-    Button::new(id.into())
+fn outline_button(id: impl Into<ElementId>, label: &'static str) -> Button {
+    Button::new(id)
         .outline()
         .label(label)
         .h(px(CONTROL_HEIGHT))

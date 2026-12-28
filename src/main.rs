@@ -15,6 +15,7 @@ mod worker;
 use std::cell::{Cell, RefCell};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
 use gpui_kit::{
@@ -60,7 +61,7 @@ fn configure_theme(cx: &mut App) {
 
 fn open_main_window(
     requests: mpsc::Sender<Request>,
-    updates: watch::Receiver<Snapshot>,
+    updates: watch::Receiver<Arc<Snapshot>>,
     quit_on_close: bool,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
@@ -98,7 +99,7 @@ fn open_main_window(
 fn show_or_reopen_window(
     window_slot: &Rc<RefCell<Option<AnyWindowHandle>>>,
     requests: &mpsc::Sender<Request>,
-    updates: &watch::Receiver<Snapshot>,
+    updates: &watch::Receiver<Arc<Snapshot>>,
     quit_on_close: bool,
     cx: &mut App,
 ) {

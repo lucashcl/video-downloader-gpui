@@ -131,14 +131,19 @@ fn parse_metadata(body: &[u8]) -> Result<Metadata> {
         qualities: fields
             .formats
             .as_deref()
-            .map(|formats| qualities(formats, duration)),
+            .map(|formats| Arc::from(qualities(formats, duration))),
         height: whole(fields.height),
         title: fields.title,
-        author: fields.author_name.or(fields.uploader).or(fields.channel),
+        author: fields
+            .author_name
+            .or(fields.uploader)
+            .or(fields.channel)
+            .map(Arc::from),
         thumbnail_url: fields
             .thumbnail_url
             .or(fields.thumbnail)
-            .filter(|url| !url.is_empty() && url.len() <= 8192),
+            .filter(|url| !url.is_empty() && url.len() <= 8192)
+            .map(Arc::from),
         duration,
     })
 }
@@ -317,7 +322,7 @@ fn download_command(item: &Download, folder: &Path, concurrent_fragments: usize)
     if let Some(location) = crate::tools::ffmpeg_location() {
         command.command_mut().arg("--ffmpeg-location").arg(location);
     }
-    command.command_mut().args(["--", &item.url]);
+    command.command_mut().args(["--", item.url.as_ref()]);
     command
 }
 
@@ -593,7 +598,7 @@ mod tests {
             id: 1,
             url: "https://example.org/video".into(),
             format: Format::Video,
-            folder: PathBuf::from("."),
+            folder: Path::new(".").into(),
             title: None,
             thumbnail_url: None,
             status: crate::model::Status::Pending,
@@ -691,7 +696,7 @@ mod tests {
             id: 1,
             url: "https://example.org/video".into(),
             format: Format::Video,
-            folder: PathBuf::from("."),
+            folder: Path::new(".").into(),
             title: None,
             thumbnail_url: None,
             status: crate::model::Status::Pending,

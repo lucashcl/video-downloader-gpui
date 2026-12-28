@@ -3,6 +3,7 @@ mod integration_tests;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -116,7 +117,7 @@ const DOWNLOAD_SLOTS: usize = 4;
 
 pub struct Backend {
     pub requests: mpsc::Sender<Request>,
-    pub updates: watch::Receiver<Snapshot>,
+    pub updates: watch::Receiver<Arc<Snapshot>>,
     pub activations: watch::Receiver<u64>,
     shutdown: oneshot::Sender<()>,
     thread: JoinHandle<()>,
@@ -125,7 +126,7 @@ pub struct Backend {
 impl Backend {
     pub fn start(activation: Option<ActivationServer>) -> Result<Self> {
         let (requests, pending) = mpsc::channel(32);
-        let (state, updates) = watch::channel(Snapshot::default());
+        let (state, updates) = watch::channel(Arc::new(Snapshot::default()));
         let (activation_tx, activations) = watch::channel(0_u64);
         let (shutdown, stop) = oneshot::channel();
         let thread = thread::Builder::new()
@@ -144,6 +145,7 @@ impl Backend {
                     });
                 if let Err(error) = result {
                     state.send_modify(|snapshot| {
+                        let snapshot = Arc::make_mut(snapshot);
                         snapshot.set_notice(format!("{error:#}"));
                         snapshot.stopped = true;
                     });
@@ -186,6 +188,7 @@ struct Queue {
     download_tasks: JoinSet<Event>,
     background_tasks: JoinSet<Event>,
     snapshot: Snapshot,
+    active_dirty: bool,
     tools_busy: bool,
     tools_progress: mpsc::Sender<String>,
     staged_update: bool,
@@ -194,7 +197,7 @@ struct Queue {
 async fn run(
     (store, settings): (Store, Settings),
     mut requests: mpsc::Receiver<Request>,
-    updates: &watch::Sender<Snapshot>,
+    updates: &watch::Sender<Arc<Snapshot>>,
     mut stop: oneshot::Receiver<()>,
     download_slots: usize,
 ) -> Result<()> {
@@ -213,19 +216,18 @@ async fn run(
         download_tasks: JoinSet::new(),
         background_tasks: JoinSet::new(),
         snapshot: Snapshot::new(settings),
+        active_dirty: false,
         tools_busy: false,
         tools_progress,
         staged_update: false,
     };
-    queue.load_history()?;
+    queue.load_history(true).await?;
     queue.load_thumbnails();
     queue.publish(updates);
 
-    let mut refreshed = tokio::time::interval(Duration::from_millis(125));
-    refreshed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut refresh: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut tools_check = tokio::time::interval(tools::CHECK_INTERVAL);
     tools_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut dirty = false;
     let result = loop {
         tokio::select! {
             _ = &mut stop => break Ok(()),
@@ -238,7 +240,9 @@ async fn run(
             },
             Some((id, update)) = inbox.recv() => {
                 let metadata_changed = matches!(update, Update::Metadata(_));
-                dirty |= queue.update_job(id, update);
+                if queue.update_job(id, update) && refresh.is_none() {
+                    refresh = Some(Box::pin(tokio::time::sleep(Duration::from_millis(125))));
+                }
                 if metadata_changed {
                     queue.load_thumbnails();
                 }
@@ -249,34 +253,34 @@ async fn run(
                 while let Ok((id, update)) = inbox.try_recv() {
                     queue.update_job(id, update);
                 }
-                if let Err(error) = result.context("Uma tarefa de download foi interrompida.")
-                    .and_then(|event| queue.finish(event))
-                {
-                    break Err(error.context("Não foi possível atualizar a fila."));
+                if let Err(error) = queue.handle_task_result(result, "Uma tarefa de download foi interrompida.").await {
+                    break Err(error);
                 }
             },
             Some(result) = queue.background_tasks.join_next() => {
-                if let Err(error) = result.context("Uma tarefa em segundo plano foi interrompida.")
-                    .and_then(|event| queue.finish(event))
-                {
-                    break Err(error.context("Não foi possível atualizar a fila."));
+                if let Err(error) = queue.handle_task_result(result, "Uma tarefa em segundo plano foi interrompida.").await {
+                    break Err(error);
                 }
             },
             _ = tools_check.tick() => queue.start_tools(Job::Detect {
                 auto_update: queue.settings.auto_update,
             }),
             Some(text) = tools_inbox.recv() => {
-                dirty |= queue.tools_busy;
                 if queue.tools_busy {
                     queue.snapshot.tools.busy = Some(text);
+                    if refresh.is_none() {
+                        refresh = Some(Box::pin(tokio::time::sleep(Duration::from_millis(125))));
+                    }
                 }
                 continue;
             },
-            _ = refreshed.tick() => {
-                if dirty {
-                    queue.publish(updates);
-                    dirty = false;
+            () = async {
+                if let Some(timer) = refresh.as_mut() {
+                    timer.await;
                 }
+            }, if refresh.is_some() => {
+                queue.publish(updates);
+                refresh = None;
                 continue;
             }
         }
@@ -287,13 +291,26 @@ async fn run(
         }
         queue.load_thumbnails();
         queue.publish(updates);
-        dirty = false;
+        refresh = None;
     };
 
     queue.shutdown(result).await
 }
 
 impl Queue {
+    async fn handle_task_result(
+        &mut self,
+        result: std::result::Result<Event, tokio::task::JoinError>,
+        interrupted: &'static str,
+    ) -> Result<()> {
+        let event = result
+            .context(interrupted)
+            .context("Não foi possível atualizar a fila.")?;
+        self.finish(event)
+            .await
+            .context("Não foi possível atualizar a fila.")
+    }
+
     async fn shutdown(mut self, mut result: Result<()>) -> Result<()> {
         for cancel in self.running.values_mut().filter_map(Option::take) {
             let _ = cancel.send(());
@@ -314,9 +331,12 @@ impl Queue {
         result
     }
 
-    fn publish(&mut self, updates: &watch::Sender<Snapshot>) {
-        self.snapshot.active = self.jobs.values().cloned().collect();
-        updates.send_replace(self.snapshot.clone());
+    fn publish(&mut self, updates: &watch::Sender<Arc<Snapshot>>) {
+        if self.active_dirty {
+            self.snapshot.active = self.jobs.values().cloned().collect();
+            self.active_dirty = false;
+        }
+        updates.send_replace(Arc::new(self.snapshot.clone()));
     }
 
     fn load_thumbnails(&mut self) {
@@ -374,31 +394,48 @@ impl Queue {
         }
     }
 
-    fn load_history(&mut self) -> Result<()> {
+    async fn load_history(&mut self, refresh_counts: bool) -> Result<()> {
         let (mut items, more) = self.store.history(
             self.snapshot.limit,
             self.snapshot.filter,
             &self.snapshot.query,
         )?;
-        for item in &mut items {
-            if item.thumbnail_url.is_none() {
-                item.thumbnail_url = self
-                    .store
-                    .metadata(&item.url)?
-                    .and_then(|info| info.thumbnail_url);
-            }
-            if let Status::Completed(path) = &item.status {
-                item.file = match std::fs::metadata(path) {
-                    Ok(file) => FileState::Present(file.len()),
-                    Err(error) if error.kind() == ErrorKind::NotFound => FileState::Missing,
-                    Err(_) => FileState::Unknown,
-                };
+        let paths: Vec<(usize, PathBuf)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| match &item.status {
+                Status::Completed(path) => Some((index, path.clone())),
+                _ => None,
+            })
+            .collect();
+        if !paths.is_empty() {
+            let states = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .map(|(index, path)| {
+                        let state = match std::fs::metadata(path) {
+                            Ok(file) => FileState::Present(file.len()),
+                            Err(error) if error.kind() == ErrorKind::NotFound => FileState::Missing,
+                            Err(_) => FileState::Unknown,
+                        };
+                        (index, state)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .context("A verificação de arquivos do histórico foi interrompida.")?;
+            for (index, state) in states {
+                if let Some(item) = items.get_mut(index) {
+                    item.file = state;
+                }
             }
         }
         self.snapshot.history = items.into();
         self.snapshot.more = more;
-        self.snapshot.utc_offset = self.store.utc_offset()?;
-        self.snapshot.history_counts = self.store.history_counts()?;
+        if refresh_counts {
+            self.snapshot.utc_offset = self.store.utc_offset()?;
+            self.snapshot.history_counts = self.store.history_counts()?;
+        }
         Ok(())
     }
 
@@ -406,14 +443,14 @@ impl Queue {
         match request {
             Request::Enqueue(url, choice) => self.enqueue(&url, choice),
             Request::Preview(url) => self.preview(url),
-            Request::Retry(id) => self.retry(id),
-            Request::Cancel(id) => self.cancel(id),
+            Request::Retry(id) => self.retry(id).await,
+            Request::Cancel(id) => self.cancel(id).await,
             Request::OpenFolder(id) => self.open_folder(id).await,
             Request::Remove { id, delete_file } => self.remove(id, delete_file).await,
             Request::LoadMore => {
                 if self.snapshot.more {
                     self.snapshot.limit += PAGE_SIZE;
-                    self.load_history()?;
+                    self.load_history(false).await?;
                 }
                 Ok(())
             }
@@ -421,12 +458,12 @@ impl Queue {
                 self.snapshot.filter = filter;
                 self.snapshot.query = query;
                 self.snapshot.limit = PAGE_SIZE;
-                self.load_history()
+                self.load_history(false).await
             }
             Request::ClearHistory => {
                 let removed = self.store.clear_history()?;
                 self.snapshot.limit = PAGE_SIZE;
-                self.load_history()?;
+                self.load_history(true).await?;
                 self.snapshot.set_notice(match removed {
                     0 => "O histórico já estava vazio.".into(),
                     1 => "1 registro removido do histórico.".into(),
@@ -506,7 +543,7 @@ impl Queue {
             id: 0,
             url: url.into(),
             format,
-            folder: self.settings.output_folder.clone(),
+            folder: self.settings.output_folder.as_path().into(),
             title: metadata.as_ref().map(|metadata| metadata.title.clone()),
             duration: metadata.as_ref().and_then(|metadata| metadata.duration),
             thumbnail_url: metadata
@@ -525,6 +562,7 @@ impl Queue {
         };
         item.id = self.store.insert(&item)?;
         self.jobs.insert(item.id, item);
+        self.active_dirty = true;
         Ok(())
     }
 
@@ -534,18 +572,19 @@ impl Queue {
             !self
                 .jobs
                 .values()
-                .any(|item| item.url == url && item.format == format),
+                .any(|item| item.url.as_ref() == url && item.format == format),
             "Esse link já está na fila para o mesmo formato."
         );
         Ok(())
     }
 
-    fn retry(&mut self, id: i64) -> Result<()> {
+    async fn retry(&mut self, id: i64) -> Result<()> {
         let mut item = self.store.find(id)?.context("Download não encontrado.")?;
         let retryable = match &item.status {
             Status::Failed(_) | Status::Cancelled => true,
             // A completed download can be fetched again once its file is gone.
-            Status::Completed(path) => std::fs::symlink_metadata(path)
+            Status::Completed(path) => tokio::fs::symlink_metadata(path)
+                .await
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound),
             _ => false,
         };
@@ -562,15 +601,17 @@ impl Queue {
         item.created_at = Some(now());
         self.store.update(&item)?;
         self.jobs.insert(id, item);
-        self.load_history()
+        self.active_dirty = true;
+        self.load_history(true).await
     }
 
-    fn cancel(&mut self, id: i64) -> Result<()> {
+    async fn cancel(&mut self, id: i64) -> Result<()> {
         if let Some(item) = self.jobs.get_mut(&id) {
             if let Some(cancel) = self.running.get_mut(&id) {
                 if let Some(cancel) = cancel.take() {
                     let _ = cancel.send(());
                     item.status = Status::Cancelling;
+                    self.active_dirty = true;
                 }
             } else {
                 let mut item = item.clone();
@@ -578,15 +619,17 @@ impl Queue {
                 item.finished_at = Some(now());
                 self.store.update(&item)?;
                 self.jobs.remove(&id);
-                self.load_history()?;
+                self.active_dirty = true;
+                self.load_history(true).await?;
             }
         }
         Ok(())
     }
 
     fn start_pending(&mut self) -> Result<()> {
-        for item in self.jobs.values_mut() {
-            if self.running.len() >= self.download_slots {
+        let mut started = Vec::new();
+        for item in self.jobs.values() {
+            if self.running.len() + started.len() >= self.download_slots {
                 break;
             }
             if !matches!(item.status, Status::Pending) {
@@ -594,12 +637,21 @@ impl Queue {
             }
             let mut job = item.clone();
             job.status = Status::Running;
-            self.store.update(&job)?;
-            item.status = Status::Running;
+            started.push(job);
+        }
+        if started.is_empty() {
+            return Ok(());
+        }
+        self.store.update_batch(&started)?;
+        self.active_dirty = true;
+        let concurrent_fragments = self.settings.concurrent_fragments;
+        for job in started {
+            if let Some(item) = self.jobs.get_mut(&job.id) {
+                item.status = Status::Running;
+            }
             let (cancel, cancelled) = oneshot::channel();
             self.running.insert(job.id, Some(cancel));
             let progress = self.progress.clone();
-            let concurrent_fragments = self.settings.concurrent_fragments;
             self.download_tasks.spawn(async move {
                 let result = media::download(
                     &job,
@@ -681,10 +733,11 @@ impl Queue {
                 item.progress = percent;
             }
         }
+        self.active_dirty = true;
         true
     }
 
-    fn finish(&mut self, event: Event) -> Result<()> {
+    async fn finish(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Thumbnail(url, image) => {
                 self.thumbnail_tasks.remove(&url);
@@ -694,7 +747,7 @@ impl Queue {
             }
             Event::Finished(id, result) => {
                 self.persist_result(id, result)?;
-                self.load_history()?;
+                self.load_history(true).await?;
                 self.apply_staged_update();
             }
             Event::Tools(outcome) => {
@@ -716,9 +769,14 @@ impl Queue {
                 let preview = match result {
                     Ok(mut info) => {
                         info.thumbnail_url = info.thumbnail_url.or_else(|| youtube_thumbnail(&url));
-                        for item in self.jobs.values_mut().filter(|item| item.url == url) {
+                        for item in self
+                            .jobs
+                            .values_mut()
+                            .filter(|item| item.url.as_ref() == url)
+                        {
                             if item.thumbnail_url.is_none() {
                                 item.thumbnail_url.clone_from(&info.thumbnail_url);
+                                self.active_dirty = true;
                             }
                         }
                         if let Err(error) = self.store.save_metadata(&url, &info) {
@@ -726,13 +784,11 @@ impl Queue {
                                 .set_notice(format!("Não foi possível salvar o cache. {error:#}"));
                         }
                         if info.thumbnail_url.is_some()
-                            && self
-                                .snapshot
-                                .history
-                                .iter()
-                                .any(|item| item.url == url && item.thumbnail_url.is_none())
+                            && self.snapshot.history.iter().any(|item| {
+                                item.url.as_ref() == url && item.thumbnail_url.is_none()
+                            })
                         {
-                            self.load_history()?;
+                            self.load_history(false).await?;
                         }
                         Preview::Ready(info)
                     }
@@ -750,6 +806,7 @@ impl Queue {
     fn persist_result(&mut self, id: i64, result: Result<Option<PathBuf>>) -> Result<()> {
         self.running.remove(&id);
         if let Some(mut item) = self.jobs.remove(&id) {
+            self.active_dirty = true;
             item.status = match result {
                 Ok(Some(path)) => Status::Completed(path),
                 Ok(None) => Status::Cancelled,
@@ -772,7 +829,7 @@ impl Queue {
             Ok(path) => path,
             Err(error) => {
                 // Show "Arquivo não encontrado" on the card if it was moved or deleted.
-                self.load_history()?;
+                self.load_history(false).await?;
                 return Err(error);
             }
         };
@@ -799,7 +856,7 @@ impl Queue {
             }
         }
         self.store.remove(id)?;
-        self.load_history()
+        self.load_history(true).await
     }
 }
 
