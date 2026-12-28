@@ -14,10 +14,12 @@ use crate::model::{
     matches_normalized_query, normalize_query,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const STATUS_OTHER: i64 = 0;
 const STATUS_COMPLETED: i64 = 1;
 const STATUS_FAILED: i64 = 2;
+/// Prazo de retenção de miniaturas em cache (30 dias).
+const THUMBNAIL_TTL_SECS: i64 = 30 * 86_400;
 
 const fn status_kind(status: &Status) -> i64 {
     match status {
@@ -113,37 +115,51 @@ impl Store {
             return Ok(());
         }
         let tx = self.db.transaction()?;
-        let has_status_kind = {
-            let mut stmt = tx.prepare("PRAGMA table_info(downloads)")?;
-            let names = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            names.iter().any(|name| name == "status_kind")
-        };
-        if !has_status_kind {
-            tx.execute(
-                "ALTER TABLE downloads ADD COLUMN status_kind INTEGER NOT NULL DEFAULT 0",
-                [],
+        if version < 1 {
+            let has_status_kind = {
+                let mut stmt = tx.prepare("PRAGMA table_info(downloads)")?;
+                let names = stmt
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                names.iter().any(|name| name == "status_kind")
+            };
+            if !has_status_kind {
+                tx.execute(
+                    "ALTER TABLE downloads ADD COLUMN status_kind INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            tx.execute_batch(
+                "UPDATE downloads
+                 SET status_kind = CASE
+                    WHEN json_extract(item, '$.status.Completed') IS NOT NULL THEN 1
+                    WHEN json_extract(item, '$.status.Failed') IS NOT NULL THEN 2
+                    ELSE 0
+                 END;
+                 DELETE FROM metadata WHERE json_type(data, '$.thumbnail_url') IS NULL;
+                 DROP INDEX IF EXISTS downloads_active_id;
+                 CREATE INDEX IF NOT EXISTS downloads_history_status_order
+                    ON downloads (
+                        active,
+                        status_kind,
+                        coalesce(json_extract(item, '$.finished_at'), 0) DESC,
+                        id DESC
+                    );
+                 PRAGMA user_version = 1;",
             )?;
         }
-        tx.execute_batch(
-            "UPDATE downloads
-             SET status_kind = CASE
-                WHEN json_extract(item, '$.status.Completed') IS NOT NULL THEN 1
-                WHEN json_extract(item, '$.status.Failed') IS NOT NULL THEN 2
-                ELSE 0
-             END;
-             DELETE FROM metadata WHERE json_type(data, '$.thumbnail_url') IS NULL;
-             DROP INDEX IF EXISTS downloads_active_id;
-             CREATE INDEX IF NOT EXISTS downloads_history_status_order
-                ON downloads (
-                    active,
-                    status_kind,
-                    coalesce(json_extract(item, '$.finished_at'), 0) DESC,
-                    id DESC
-                );
-             PRAGMA user_version = 1;",
-        )?;
+        if version < 2 {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS thumbnails (
+                    url TEXT PRIMARY KEY,
+                    data BLOB NOT NULL,
+                    fetched_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS thumbnails_fetched_at
+                    ON thumbnails (fetched_at DESC);
+                 PRAGMA user_version = 2;",
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -374,6 +390,39 @@ impl Store {
                     )",
             )?;
             prune.execute([])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lê os bytes comprimidos da miniatura em cache (até 30 dias), sem tocar na rede.
+    pub fn thumbnail(&self, url: &str) -> Result<Option<Vec<u8>>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data FROM thumbnails
+             WHERE url = ?1 AND fetched_at >= unixepoch() - ?2",
+        )?;
+        Ok(stmt
+            .query_row(params![url, THUMBNAIL_TTL_SECS], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Salva a miniatura comprimida em `BLOB`, mantendo no máximo as 500 mais recentes.
+    pub fn save_thumbnail(&mut self, url: &str, data: &[u8]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO thumbnails (url, data, fetched_at) VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT(url) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
+            )?;
+            upsert.execute(params![url, data])?;
+            let mut prune = tx.prepare_cached(
+                "DELETE FROM thumbnails
+                 WHERE fetched_at < unixepoch() - ?1
+                    OR rowid IN (
+                        SELECT rowid FROM thumbnails ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET 500
+                    )",
+            )?;
+            prune.execute([THUMBNAIL_TTL_SECS])?;
         }
         tx.commit()?;
         Ok(())
@@ -715,6 +764,35 @@ mod tests {
         let (failed, _) = store.history(25, Filter::Failed, "")?;
         assert_eq!(failed.len(), 1);
         assert!(store.metadata("https://legacy.example/no-thumb")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn caches_thumbnail_blobs_and_uses_index_for_pruning() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let (mut store, _) = Store::open_at(path, path, path.into())?;
+
+        let url = "https://img.example/thumb.jpg";
+        assert!(store.thumbnail(url)?.is_none());
+        store.save_thumbnail(url, &[0xFF, 0xD8, 0xFF, 0xD9])?;
+        assert_eq!(
+            store.thumbnail(url)?.as_deref(),
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9][..])
+        );
+
+        let mut stmt = store.db.prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT rowid FROM thumbnails ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET 500",
+        )?;
+        let plan = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("thumbnails_fetched_at")),
+            "unexpected thumbnail prune plan: {plan:?}"
+        );
         Ok(())
     }
 }

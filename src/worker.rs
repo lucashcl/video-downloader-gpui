@@ -46,7 +46,9 @@ trait WorkerServices: Send + Sync + 'static {
         cancel: oneshot::Receiver<()>,
     ) -> BoxFuture<Result<Metadata>>;
 
-    fn load_thumbnail(&self, url: String) -> BoxFuture<Result<Arc<RenderImage>>>;
+    fn fetch_thumbnail(&self, url: String) -> BoxFuture<Result<(Arc<RenderImage>, Vec<u8>)>>;
+
+    fn decode_thumbnail(&self, bytes: Vec<u8>) -> BoxFuture<Result<Arc<RenderImage>>>;
 
     fn run_tools(
         &self,
@@ -91,9 +93,13 @@ impl WorkerServices for LiveServices {
         Box::pin(async move { media::metadata(&http, &url, formats, &tools, cancel).await })
     }
 
-    fn load_thumbnail(&self, url: String) -> BoxFuture<Result<Arc<RenderImage>>> {
+    fn fetch_thumbnail(&self, url: String) -> BoxFuture<Result<(Arc<RenderImage>, Vec<u8>)>> {
         let http = self.http.clone();
-        Box::pin(async move { crate::thumbnail::load(&http, &url).await })
+        Box::pin(async move { crate::thumbnail::fetch(&http, &url).await })
+    }
+
+    fn decode_thumbnail(&self, bytes: Vec<u8>) -> BoxFuture<Result<Arc<RenderImage>>> {
+        Box::pin(async move { crate::thumbnail::decode_cached(bytes).await })
     }
 
     fn run_tools(
@@ -201,6 +207,8 @@ pub enum Request {
     SaveSettings(Settings),
     InstallTools,
     CheckToolUpdates,
+    /// URLs de miniaturas atualmente na janela visível (viewport + margem) da lista.
+    VisibleThumbnails(Vec<Arc<str>>),
 }
 
 const DOWNLOAD_SLOTS: usize = 4;
@@ -259,11 +267,18 @@ impl Backend {
 }
 
 enum Event {
-    Thumbnail(String, Option<Arc<RenderImage>>),
+    Thumbnail {
+        url: String,
+        image: Option<Arc<RenderImage>>,
+        cache_bytes: Option<Vec<u8>>,
+    },
     Finished(i64, Result<Option<PathBuf>>),
     Preview(String, String, Result<Metadata>),
     Tools(tools::Outcome),
 }
+
+/// Quantas miniaturas iniciais pré-aquecer antes de a UI reportar a viewport do `ListState`.
+const INITIAL_THUMBNAIL_WINDOW: usize = 16;
 
 struct Queue {
     download_slots: usize,
@@ -275,6 +290,7 @@ struct Queue {
     preview_cancel: Option<oneshot::Sender<()>>,
     active_previews: usize,
     thumbnail_tasks: BTreeSet<String>,
+    visible_thumbnails: Option<Vec<Arc<str>>>,
     progress: mpsc::Sender<(i64, Update)>,
     download_tasks: JoinSet<Event>,
     background_tasks: JoinSet<Event>,
@@ -318,25 +334,14 @@ async fn run_with_services(
 ) -> Result<()> {
     let (progress, mut inbox) = mpsc::channel(64);
     let (tools_progress, mut tools_inbox) = mpsc::channel(16);
-    let mut queue = Queue {
+    let mut queue = Queue::new(
         download_slots,
         store,
         services,
-        settings: settings.clone(),
-        jobs: BTreeMap::new(),
-        running: BTreeMap::new(),
-        preview_cancel: None,
-        active_previews: 0,
-        thumbnail_tasks: BTreeSet::new(),
+        settings,
         progress,
-        download_tasks: JoinSet::new(),
-        background_tasks: JoinSet::new(),
-        snapshot: Snapshot::new(settings),
-        active_dirty: false,
-        tools_busy: false,
         tools_progress,
-        staged_update: false,
-    };
+    );
     queue.load_history(true).await?;
     queue.load_thumbnails();
     queue.publish(updates);
@@ -349,6 +354,14 @@ async fn run_with_services(
             _ = &mut stop => break Ok(()),
             request = requests.recv() => {
                 let Some(request) = request else { break Ok(()); };
+                if let Request::VisibleThumbnails(urls) = request {
+                    queue.visible_thumbnails = Some(urls);
+                    if queue.load_thumbnails() {
+                        queue.publish(updates);
+                        refresh = None;
+                    }
+                    continue;
+                }
                 queue.snapshot.notice = None;
                 if let Err(error) = queue.request(request).await {
                     queue.snapshot.set_notice(format!("{error:#}"));
@@ -414,6 +427,36 @@ async fn run_with_services(
 }
 
 impl Queue {
+    fn new(
+        download_slots: usize,
+        store: Store,
+        services: Arc<dyn WorkerServices>,
+        settings: Settings,
+        progress: mpsc::Sender<(i64, Update)>,
+        tools_progress: mpsc::Sender<String>,
+    ) -> Self {
+        Self {
+            download_slots,
+            store,
+            services,
+            settings: settings.clone(),
+            jobs: BTreeMap::new(),
+            running: BTreeMap::new(),
+            preview_cancel: None,
+            active_previews: 0,
+            thumbnail_tasks: BTreeSet::new(),
+            visible_thumbnails: None,
+            progress,
+            download_tasks: JoinSet::new(),
+            background_tasks: JoinSet::new(),
+            snapshot: Snapshot::new(settings),
+            active_dirty: false,
+            tools_busy: false,
+            tools_progress,
+            staged_update: false,
+        }
+    }
+
     async fn handle_task_result(
         &mut self,
         result: std::result::Result<Event, tokio::task::JoinError>,
@@ -455,20 +498,30 @@ impl Queue {
         updates.send_replace(Arc::new(self.snapshot.clone()));
     }
 
-    fn load_thumbnails(&mut self) {
+    fn load_thumbnails(&mut self) -> bool {
         let preview = match &self.snapshot.preview {
             Some((_, Preview::Ready(metadata))) => metadata.thumbnail_url.as_deref(),
             _ => None,
         };
-        let desired: Vec<&str> = preview
+        let mut desired: Vec<&str> = preview
             .into_iter()
             .chain(
                 self.jobs
                     .values()
-                    .chain(self.snapshot.history.iter())
                     .filter_map(|item| item.thumbnail_url.as_deref()),
             )
             .collect();
+        if let Some(visible) = &self.visible_thumbnails {
+            desired.extend(visible.iter().map(Arc::as_ref));
+        } else {
+            desired.extend(
+                self.snapshot
+                    .history
+                    .iter()
+                    .take(INITIAL_THUMBNAIL_WINDOW)
+                    .filter_map(|item| item.thumbnail_url.as_deref()),
+            );
+        }
         let desired_set: BTreeSet<&str> = desired.iter().copied().collect();
 
         let has_removals = self
@@ -492,7 +545,7 @@ impl Queue {
             available_slots -= 1;
         }
         if !has_removals && to_fetch.is_empty() {
-            return;
+            return false;
         }
 
         let thumbnails = Arc::make_mut(&mut self.snapshot.thumbnails);
@@ -502,12 +555,33 @@ impl Queue {
         for url in to_fetch {
             self.thumbnail_tasks.insert(url.clone());
             thumbnails.insert(url.clone(), None);
+            let cached_blob = self.store.thumbnail(&url).ok().flatten();
             let services = Arc::clone(&self.services);
             self.background_tasks.spawn(async move {
-                let image = services.load_thumbnail(url.clone()).await.ok();
-                Event::Thumbnail(url, image)
+                if let Some(bytes) = cached_blob
+                    && let Ok(image) = services.decode_thumbnail(bytes).await
+                {
+                    return Event::Thumbnail {
+                        url,
+                        image: Some(image),
+                        cache_bytes: None,
+                    };
+                }
+                match services.fetch_thumbnail(url.clone()).await {
+                    Ok((image, bytes)) => Event::Thumbnail {
+                        url,
+                        image: Some(image),
+                        cache_bytes: Some(bytes),
+                    },
+                    Err(_) => Event::Thumbnail {
+                        url,
+                        image: None,
+                        cache_bytes: None,
+                    },
+                }
             });
         }
+        true
     }
 
     async fn load_history(&mut self, refresh_counts: bool) -> Result<()> {
@@ -574,17 +648,23 @@ impl Queue {
                 self.snapshot.filter = filter;
                 self.snapshot.query = query;
                 self.snapshot.limit = PAGE_SIZE;
+                self.visible_thumbnails = None;
                 self.load_history(false).await
             }
             Request::ClearHistory => {
                 let removed = self.store.clear_history()?;
                 self.snapshot.limit = PAGE_SIZE;
+                self.visible_thumbnails = None;
                 self.load_history(true).await?;
                 self.snapshot.set_notice(match removed {
                     0 => "O histórico já estava vazio.".into(),
                     1 => "1 registro removido do histórico.".into(),
                     _ => format!("{removed} registros removidos do histórico."),
                 });
+                Ok(())
+            }
+            Request::VisibleThumbnails(urls) => {
+                self.visible_thumbnails = Some(urls);
                 Ok(())
             }
             Request::InstallTools => {
@@ -864,8 +944,15 @@ impl Queue {
 
     async fn finish(&mut self, event: Event) -> Result<()> {
         match event {
-            Event::Thumbnail(url, image) => {
+            Event::Thumbnail {
+                url,
+                image,
+                cache_bytes,
+            } => {
                 self.thumbnail_tasks.remove(&url);
+                if let Some(bytes) = cache_bytes {
+                    let _ = self.store.save_thumbnail(&url, &bytes);
+                }
                 if let Some(slot) = Arc::make_mut(&mut self.snapshot.thumbnails).get_mut(&url) {
                     *slot = image;
                 }
@@ -1051,6 +1138,8 @@ mod tests {
         tools_outcomes: Mutex<VecDeque<tools::Outcome>>,
         tools_jobs: Mutex<Vec<Job>>,
         staged_applied: AtomicUsize,
+        thumbnail_fetches: AtomicUsize,
+        thumbnail_decodes: AtomicUsize,
         started_notify: tokio::sync::Notify,
     }
 
@@ -1063,6 +1152,8 @@ mod tests {
                 tools_outcomes: Mutex::new(VecDeque::new()),
                 tools_jobs: Mutex::new(Vec::new()),
                 staged_applied: AtomicUsize::new(0),
+                thumbnail_fetches: AtomicUsize::new(0),
+                thumbnail_decodes: AtomicUsize::new(0),
                 started_notify: tokio::sync::Notify::new(),
             })
         }
@@ -1141,8 +1232,26 @@ mod tests {
             })
         }
 
-        fn load_thumbnail(&self, _url: String) -> BoxFuture<Result<Arc<RenderImage>>> {
-            Box::pin(async { bail!("sem miniatura em teste") })
+        fn fetch_thumbnail(&self, _url: String) -> BoxFuture<Result<(Arc<RenderImage>, Vec<u8>)>> {
+            self.thumbnail_fetches.fetch_add(1, Ordering::Relaxed);
+            let frame = image::Frame::new(image::RgbaImage::from_pixel(
+                1,
+                1,
+                image::Rgba([10, 20, 30, 255]),
+            ));
+            let img = Arc::new(RenderImage::new(vec![frame]));
+            Box::pin(async move { Ok((img, vec![1, 2, 3, 4])) })
+        }
+
+        fn decode_thumbnail(&self, _bytes: Vec<u8>) -> BoxFuture<Result<Arc<RenderImage>>> {
+            self.thumbnail_decodes.fetch_add(1, Ordering::Relaxed);
+            let frame = image::Frame::new(image::RgbaImage::from_pixel(
+                1,
+                1,
+                image::Rgba([10, 20, 30, 255]),
+            ));
+            let img = Arc::new(RenderImage::new(vec![frame]));
+            Box::pin(async move { Ok(img) })
         }
 
         fn run_tools(
@@ -1540,6 +1649,58 @@ mod tests {
             .await?;
         assert!(!failed.more);
         assert_eq!(failed.history_counts, (30, 20, 10));
+        harness.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn loads_visible_thumbnails_from_sqlite_cache_without_refetching() -> Result<()> {
+        let mut harness = Harness::start(2)?;
+        let url: Arc<str> = "https://img.example/cached.jpg".into();
+
+        // First appearance in viewport -> fetches from network and persists BLOB in SQLite.
+        harness
+            .requests
+            .send(Request::VisibleThumbnails(vec![Arc::clone(&url)]))
+            .await?;
+        let loaded = harness
+            .wait_for(|s| s.thumbnail(Some(url.as_ref())).is_some())
+            .await?;
+        assert!(loaded.thumbnail(Some(url.as_ref())).is_some());
+        assert_eq!(
+            harness.services.thumbnail_fetches.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            harness.services.thumbnail_decodes.load(Ordering::Relaxed),
+            0
+        );
+
+        // Scrolling away evicts the RenderImage from memory/VRAM.
+        harness
+            .requests
+            .send(Request::VisibleThumbnails(Vec::new()))
+            .await?;
+        let evicted = harness
+            .wait_for(|s| s.thumbnail(Some(url.as_ref())).is_none())
+            .await?;
+        assert_eq!(loaded.removed_thumbnails(&evicted).len(), 1);
+
+        // Scrolling back decodes from SQLite BLOB without another network fetch.
+        harness
+            .requests
+            .send(Request::VisibleThumbnails(vec![Arc::clone(&url)]))
+            .await?;
+        harness
+            .wait_for(|s| s.thumbnail(Some(url.as_ref())).is_some())
+            .await?;
+        assert_eq!(
+            harness.services.thumbnail_fetches.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            harness.services.thumbnail_decodes.load(Ordering::Relaxed),
+            1
+        );
         harness.shutdown().await
     }
 }

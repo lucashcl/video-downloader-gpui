@@ -7,6 +7,7 @@ mod preview;
 mod settings;
 pub mod theme;
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,6 +50,8 @@ pub struct Desktop {
     search: Entity<InputState>,
     list_state: ListState,
     list_entries: Vec<ListEntry>,
+    visible_range: Range<usize>,
+    reported_thumbnails: Vec<Arc<str>>,
     settings_scroll: ScrollHandle,
     /// Consulta de metadados agendada após uma pausa na digitação.
     preview_task: Option<Task<()>>,
@@ -90,6 +93,8 @@ impl Desktop {
         let subscriptions = Self::subscriptions(&url, &search, &folder, &parallel, window, cx);
         let list_state = ListState::new(0, ListAlignment::Top, px(240.));
         list_state.set_scroll_handler(cx.listener(|view, event: &ListScrollEvent, _, cx| {
+            view.visible_range = event.visible_range.clone();
+            view.sync_visible_thumbnails();
             if event.is_scrolled && event.visible_range.end + 4 >= event.count {
                 view.request_load_more(cx);
             }
@@ -118,6 +123,8 @@ impl Desktop {
             search,
             list_state,
             list_entries: Vec::new(),
+            visible_range: 0..16,
+            reported_thumbnails: Vec::new(),
             settings_scroll: ScrollHandle::new(),
             preview_task: None,
             search_task: None,

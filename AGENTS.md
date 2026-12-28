@@ -18,7 +18,7 @@ Estas orientações se aplicam a `rust-desktop/`. O port é um aplicativo deskto
 | `src/paths.rs` e `src/http.rs` | Identificador/pastas do aplicativo e leitura HTTP com limite de tamanho. |
 | `src/worker.rs` | Fila em Tokio, canal de comandos da UI e snapshots. |
 | `src/media.rs` | Argumentos, progresso e cancelamento do `yt-dlp`, além da consulta oEmbed e seu fallback. |
-| `src/store.rs` | Histórico e cache de metadados em SQLite, configurações em TOML e recuperação de downloads interrompidos. |
+| `src/store.rs` | Histórico, cache de metadados e cache de miniaturas (`BLOB`) em SQLite, configurações em TOML e recuperação de downloads interrompidos. |
 | `src/tools.rs` | Detecção, instalação (GitHub: `yt-dlp/yt-dlp` e `BtbN/FFmpeg-Builds`, com SHA-256) e atualização em segundo plano do `yt-dlp` e do `ffmpeg` em `<dados locais>/bin`, que têm prioridade sobre o `PATH`. |
 | `src/thumbnail.rs` | Download com `reqwest`, limites de leitura e decodificação de miniaturas com `image`. |
 

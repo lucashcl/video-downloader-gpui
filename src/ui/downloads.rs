@@ -260,6 +260,7 @@ impl Desktop {
 
         if reset_scroll {
             self.list_entries = entries;
+            self.visible_range = 0..16;
             self.list_state.reset(self.list_entries.len());
         } else if entries != self.list_entries {
             let old = &self.list_entries;
@@ -278,6 +279,34 @@ impl Desktop {
             let new_count = entries.len() - prefix - suffix;
             self.list_entries = entries;
             self.list_state.splice(prefix..old_end, new_count);
+        }
+        self.sync_visible_thumbnails();
+    }
+
+    /// Informa ao worker apenas as miniaturas visíveis (com pequena margem) para manter VRAM baixa.
+    pub(super) fn sync_visible_thumbnails(&mut self) {
+        const MARGIN: usize = 4;
+        let len = self.list_entries.len();
+        let start = self.visible_range.start.saturating_sub(MARGIN).min(len);
+        let end = self.visible_range.end.saturating_add(MARGIN).min(len);
+        let mut urls: Vec<Arc<str>> = Vec::new();
+        for &entry in &self.list_entries[start..end] {
+            let item = match entry {
+                ListEntry::Active(idx, _) => self.snapshot.active.get(idx),
+                ListEntry::History(idx, _) => self.snapshot.history.get(idx),
+                ListEntry::Header(..) | ListEntry::LoadMore => None,
+            };
+            if let Some(url) = item.and_then(|item| item.thumbnail_url.as_ref())
+                && !urls
+                    .iter()
+                    .any(|existing| existing.as_ref() == url.as_ref())
+            {
+                urls.push(Arc::clone(url));
+            }
+        }
+        if urls != self.reported_thumbnails {
+            self.reported_thumbnails.clone_from(&urls);
+            let _ = self.requests.try_send(Request::VisibleThumbnails(urls));
         }
     }
 
