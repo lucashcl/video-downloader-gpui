@@ -191,30 +191,14 @@ pub async fn metadata(
 }
 
 async fn youtube_metadata(http: &Client, url: &Url) -> Result<Metadata> {
-    let mut response = http
+    let response = http
         .get("https://www.youtube.com/oembed")
         .query(&[("format", "json"), ("url", url.as_str())])
         .send()
         .await?
         .error_for_status()?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|len| len <= OEMBED_LIMIT as u64),
-        "Resposta oEmbed muito grande."
-    );
-    let capacity = response
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(OEMBED_LIMIT));
-    let mut body = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= OEMBED_LIMIT - body.len(),
-            "Resposta oEmbed muito grande."
-        );
-        body.extend_from_slice(&chunk);
-    }
+    let body =
+        crate::http::read_bounded(response, OEMBED_LIMIT, "Resposta oEmbed muito grande.").await?;
     parse_metadata(&body)
 }
 

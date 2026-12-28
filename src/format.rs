@@ -167,6 +167,12 @@ pub fn remaining(seconds: u64) -> String {
     }
 }
 
+/// Rótulo de uma resolução: `"1080p"`.
+#[must_use]
+pub fn height_label(height: u32) -> String {
+    format!("{height}p")
+}
+
 /// Duração de mídia: `3:07` ou `1:02:03`.
 #[must_use]
 #[expect(

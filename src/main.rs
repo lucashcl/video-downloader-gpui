@@ -2,9 +2,11 @@
 
 mod assets;
 mod format;
+mod http;
 mod instance;
 mod media;
 mod model;
+mod paths;
 mod store;
 mod thumbnail;
 mod tools;
@@ -17,52 +19,18 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::{Theme, ThemeMode, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, px, rgb, size,
+    AnyWindowHandle, App, AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, px, size,
 };
 use tokio::sync::{mpsc, watch};
 
 use worker::{Backend, Request, Snapshot};
 
-fn configure_theme(cx: &mut App) {
-    gpui_kit::init(cx);
-    Theme::change(ThemeMode::Dark, None, cx);
-    let theme = Theme::global_mut(cx);
-    let mut tokens = theme.semantic_tokens();
-    tokens.colors.background = rgb(ui::BACKGROUND).into();
-    tokens.colors.surface = rgb(ui::SURFACE).into();
-    tokens.colors.foreground = rgb(ui::TEXT).into();
-    tokens.colors.muted = rgb(ui::SURFACE).into();
-    tokens.colors.muted_foreground = rgb(ui::MUTED).into();
-    tokens.colors.border = rgb(ui::BORDER).into();
-    tokens.colors.input = rgb(ui::CONTROL_BORDER).into();
-    tokens.colors.primary = rgb(ui::ACCENT).into();
-    tokens.colors.primary_foreground = rgb(ui::ON_ACCENT).into();
-    tokens.colors.ring = rgb(ui::ACCENT).into();
-    tokens.radius.md = px(8.);
-    theme.apply_semantic_tokens(&tokens);
-    // Semantic tokens leave component colors alone: primary buttons (Baixar, the
-    // selected filter) need the accent set explicitly, or they render white.
-    let accent: gpui_kit::Hsla = rgb(ui::ACCENT).into();
-    let on_accent: gpui_kit::Hsla = rgb(ui::ON_ACCENT).into();
-    let accent_hover = accent.blend(gpui_kit::white().opacity(0.12));
-    let accent_active = accent.blend(gpui_kit::black().opacity(0.12));
-    theme.button_primary = accent;
-    theme.button_primary_hover = accent_hover;
-    theme.button_primary_active = accent_active;
-    theme.button_primary_foreground = on_accent;
-    theme.tokens.button_primary = accent.into();
-    theme.tokens.button_primary_hover = accent_hover.into();
-    theme.tokens.button_primary_active = accent_active.into();
-    theme.tokens.button_primary_foreground = on_accent.into();
-    Theme::sync_base(cx);
-}
-
 fn open_main_window(
     requests: mpsc::Sender<Request>,
     updates: watch::Receiver<Arc<Snapshot>>,
-    quit_on_close: bool,
+    quit_on_close: Rc<Cell<bool>>,
     cx: &mut App,
 ) -> anyhow::Result<AnyWindowHandle> {
     let mut titlebar = TitleBar::title_bar_options();
@@ -76,7 +44,7 @@ fn open_main_window(
         ))),
         window_min_size: Some(size(px(620.), px(460.))),
         titlebar: Some(titlebar),
-        app_id: Some("dev.lucashcl.VideoDownloaderRust".into()),
+        app_id: Some(paths::APP_ID.into()),
         ..TitleBar::window_options()
     };
 
@@ -85,12 +53,12 @@ fn open_main_window(
     }
 
     let (handle, _desktop) = gpui_kit::open_window(options, cx, move |window, cx| {
-        if quit_on_close {
-            window.on_window_should_close(cx, |_window, cx| {
+        window.on_window_should_close(cx, move |_window, cx| {
+            if quit_on_close.get() {
                 cx.quit();
-                true
-            });
-        }
+            }
+            true
+        });
         cx.new(|cx| ui::Desktop::new(requests, updates, window, cx))
     })?;
     Ok(handle)
@@ -100,7 +68,7 @@ fn show_or_reopen_window(
     window_slot: &Rc<RefCell<Option<AnyWindowHandle>>>,
     requests: &mpsc::Sender<Request>,
     updates: &watch::Receiver<Arc<Snapshot>>,
-    quit_on_close: bool,
+    quit_on_close: &Rc<Cell<bool>>,
     cx: &mut App,
 ) {
     let existing = *window_slot.borrow();
@@ -115,7 +83,12 @@ fn show_or_reopen_window(
         return;
     }
 
-    match open_main_window(requests.clone(), updates.clone(), quit_on_close, cx) {
+    match open_main_window(
+        requests.clone(),
+        updates.clone(),
+        Rc::clone(quit_on_close),
+        cx,
+    ) {
         Ok(handle) => {
             *window_slot.borrow_mut() = Some(handle);
             cx.activate(true);
@@ -159,19 +132,31 @@ fn main() -> ExitCode {
         .with_quit_mode(quit_mode)
         .with_assets(assets::Assets)
         .run(move |cx| {
-            configure_theme(cx);
+            ui::theme::configure(cx);
 
-            let tray = tray::start();
-            let quit_on_close = cfg!(windows) && tray.is_none();
+            let quit_on_close = Rc::new(Cell::new(cfg!(windows)));
 
-            match open_main_window(requests.clone(), updates.clone(), quit_on_close, cx) {
+            match open_main_window(
+                requests.clone(),
+                updates.clone(),
+                Rc::clone(&quit_on_close),
+                cx,
+            ) {
                 Ok(window_handle) => {
                     cx.activate(true);
                     let window_slot = Rc::new(RefCell::new(Some(window_handle)));
 
+                    // Initialize the system tray after the main window is up so slow shell IPC
+                    // does not delay first paint.
+                    let tray = tray::start();
+                    if tray.is_some() {
+                        quit_on_close.set(false);
+                    }
+
                     let activation_slot = Rc::clone(&window_slot);
                     let activation_requests = requests.clone();
                     let activation_updates = updates.clone();
+                    let activation_quit = Rc::clone(&quit_on_close);
                     cx.spawn(async move |cx| {
                         while activations.changed().await.is_ok() {
                             cx.update(|cx| {
@@ -179,7 +164,7 @@ fn main() -> ExitCode {
                                     &activation_slot,
                                     &activation_requests,
                                     &activation_updates,
-                                    quit_on_close,
+                                    &activation_quit,
                                     cx,
                                 );
                             });
@@ -187,33 +172,16 @@ fn main() -> ExitCode {
                     })
                     .detach();
 
-                    if let Some((tray_handle, mut tray_commands)) = tray {
-                        let tray_slot = Rc::clone(&window_slot);
-                        let tray_requests = requests;
-                        let tray_updates = updates;
-                        cx.spawn(async move |cx| {
-                            while let Some(command) = tray_commands.recv().await {
-                                match command {
-                                    tray::TrayCommand::Show => {
-                                        cx.update(|cx| {
-                                            show_or_reopen_window(
-                                                &tray_slot,
-                                                &tray_requests,
-                                                &tray_updates,
-                                                false,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                    tray::TrayCommand::Quit => {
-                                        tray_handle.remove();
-                                        cx.update(|cx| cx.quit());
-                                        break;
-                                    }
-                                }
-                            }
-                        })
-                        .detach();
+                    if let Some((tray_handle, tray_commands)) = tray {
+                        spawn_tray_listener(
+                            tray_handle,
+                            tray_commands,
+                            Rc::clone(&window_slot),
+                            requests,
+                            updates,
+                            Rc::clone(&quit_on_close),
+                            cx,
+                        );
                     }
                 }
                 Err(error) => {
@@ -227,4 +195,38 @@ fn main() -> ExitCode {
     backend.shutdown();
     drop(instance);
     exit.get()
+}
+
+fn spawn_tray_listener(
+    tray_handle: tray::TrayHandle,
+    mut tray_commands: mpsc::UnboundedReceiver<tray::TrayCommand>,
+    window_slot: Rc<RefCell<Option<AnyWindowHandle>>>,
+    requests: mpsc::Sender<Request>,
+    updates: watch::Receiver<Arc<Snapshot>>,
+    quit_on_close: Rc<Cell<bool>>,
+    cx: &App,
+) {
+    cx.spawn(async move |cx| {
+        while let Some(command) = tray_commands.recv().await {
+            match command {
+                tray::TrayCommand::Show => {
+                    cx.update(|cx| {
+                        show_or_reopen_window(
+                            &window_slot,
+                            &requests,
+                            &updates,
+                            &quit_on_close,
+                            cx,
+                        );
+                    });
+                }
+                tray::TrayCommand::Quit => {
+                    tray_handle.remove();
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
 }

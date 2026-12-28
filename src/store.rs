@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use directories::{ProjectDirs, UserDirs};
+use directories::UserDirs;
 use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::NamedTempFile;
 
@@ -35,7 +35,7 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> Result<(Self, Settings)> {
-        let dirs = ProjectDirs::from("dev", "lucashcl", "VideoDownloaderRust")
+        let dirs = crate::paths::project_dirs()
             .context("Não foi possível localizar as pastas do aplicativo.")?;
         let user = UserDirs::new().context("Não foi possível localizar a pasta do usuário.")?;
         let output_folder = user

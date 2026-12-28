@@ -17,11 +17,14 @@ use tokio::task::JoinSet;
 use crate::instance::ActivationServer;
 use crate::media::{self, Update};
 use crate::model::{
-    Choice, DefaultQuality, Download, FileState, Filter, Format, Metadata, PAGE_SIZE, Preview,
-    QUEUE_LIMIT, Settings, Status, now, video_url, youtube_thumbnail,
+    Choice, DefaultQuality, Download, FileState, Filter, Format, Metadata, Preview, Settings,
+    Status, now, video_url, youtube_thumbnail,
 };
 use crate::store::Store;
 use crate::tools::{self, Job, ToolsStatus};
+
+const QUEUE_LIMIT: usize = 64;
+const PAGE_SIZE: usize = 25;
 
 type Thumbnails = BTreeMap<String, Option<Arc<RenderImage>>>;
 

@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CONCURRENT_FRAGMENTS: usize = 32;
 pub const DEFAULT_CONCURRENT_FRAGMENTS: usize = 4;
-pub const QUEUE_LIMIT: usize = 64;
-pub const PAGE_SIZE: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Settings {
@@ -94,11 +92,6 @@ pub fn recommended_height(options: &[QualityOption]) -> Option<u32> {
         .filter(|height| *height <= 1080)
         .max()
         .or_else(|| heights.min())
-}
-
-/// Rótulo de uma resolução: "1080p".
-pub fn height_label(height: u32) -> String {
-    format!("{height}p")
 }
 
 const fn default_auto_update() -> bool {

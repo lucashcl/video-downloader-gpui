@@ -14,7 +14,6 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use directories::ProjectDirs;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -71,6 +70,12 @@ impl ToolsStatus {
     pub const fn missing(&self) -> bool {
         self.checked && (self.yt_dlp.version.is_none() || self.ffmpeg.version.is_none())
     }
+
+    /// Indica quando o `ffmpeg` precisa ser instalado manualmente pelo gerenciador do sistema.
+    #[must_use]
+    pub const fn needs_system_ffmpeg_hint(&self) -> bool {
+        self.checked && self.ffmpeg.version.is_none() && !cfg!(windows)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,13 +95,10 @@ pub struct Outcome {
     pub staged: bool,
 }
 
-pub fn bin_dir() -> Option<&'static Path> {
+fn bin_dir() -> Option<&'static Path> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(|| {
-        ProjectDirs::from("dev", "lucashcl", "VideoDownloaderRust")
-            .map(|dirs| dirs.data_local_dir().join("bin"))
-    })
-    .as_deref()
+    DIR.get_or_init(|| crate::paths::project_dirs().map(|dirs| dirs.data_local_dir().join("bin")))
+        .as_deref()
 }
 
 fn managed(name: &str) -> Option<PathBuf> {
@@ -341,28 +343,13 @@ async fn latest_release(client: &Client, api: &str) -> Result<Release> {
 }
 
 async fn fetch(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut response = client
+    let response = client
         .get(url)
         .header("Accept", "application/vnd.github+json, */*")
         .send()
         .await?
         .error_for_status()?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|len| len <= limit as u64),
-        "Resposta muito grande."
-    );
-    let capacity = response
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(limit));
-    let mut body = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(chunk.len() <= limit - body.len(), "Resposta muito grande.");
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+    crate::http::read_bounded(response, limit, "Resposta muito grande.").await
 }
 
 /// Baixa o `yt-dlp` mais recente para `yt-dlp.new`, já verificado. Retorna a versão.

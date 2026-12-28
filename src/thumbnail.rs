@@ -17,25 +17,8 @@ pub async fn load(client: &Client, source: &str) -> Result<Arc<RenderImage>> {
             && url.password().is_none(),
         "Endereço de miniatura inválido."
     );
-    let mut response = client.get(url).send().await?.error_for_status()?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|len| len <= MAX_BYTES as u64),
-        "Miniatura muito grande."
-    );
-    let capacity = response
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(MAX_BYTES));
-    let mut bytes = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= MAX_BYTES - bytes.len(),
-            "Miniatura muito grande."
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+    let response = client.get(url).send().await?.error_for_status()?;
+    let bytes = crate::http::read_bounded(response, MAX_BYTES, "Miniatura muito grande.").await?;
     tokio::task::spawn_blocking(move || decode(&bytes)).await?
 }
 

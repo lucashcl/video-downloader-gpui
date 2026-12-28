@@ -12,9 +12,10 @@ Estas orientações se aplicam a `rust-desktop/`. O port é um aplicativo deskto
 
 | Arquivo | Responsabilidade |
 | --- | --- |
-| `src/main.rs` | Inicialização do GPUI Kit, tema e opções de janela. |
-| `src/ui.rs`, `src/assets.rs` e `assets/` | Telas, confirmação de download e ícones. |
-| `src/model.rs` | Modelos, validação de configurações e normalização de URLs. |
+| `src/main.rs` | Inicialização do GPUI Kit, opções de janela, single-instance e bandeja do sistema. |
+| `src/ui/` (`mod.rs`, `theme.rs`, `components.rs`, `downloads.rs`, `preview.rs`, `details.rs`, `settings.rs`), `src/assets.rs` e `assets/` | Tema, componentes reutilizáveis, telas, modais e ícones tipados. |
+| `src/model.rs` e `src/format.rs` | Modelos, validação de configurações, normalização de URLs e formatação de exibição. |
+| `src/paths.rs` e `src/http.rs` | Identificador/pastas do aplicativo e leitura HTTP com limite de tamanho. |
 | `src/worker.rs` | Fila em Tokio, canal de comandos da UI e snapshots. |
 | `src/media.rs` | Argumentos, progresso e cancelamento do `yt-dlp`, além da consulta oEmbed e seu fallback. |
 | `src/store.rs` | Histórico e cache de metadados em SQLite, configurações em TOML e recuperação de downloads interrompidos. |
