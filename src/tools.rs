@@ -106,14 +106,20 @@ fn managed(name: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Caminho do `yt-dlp`: o gerenciado, se existir, ou o do `PATH`.
-pub fn yt_dlp_program() -> PathBuf {
-    managed("yt-dlp").unwrap_or_else(|| PathBuf::from("yt-dlp"))
+/// Caminhos resolvidos dos binários externos usados por `media`.
+#[derive(Clone, Debug)]
+pub struct ToolPaths {
+    pub yt_dlp: PathBuf,
+    pub ffmpeg_dir: Option<PathBuf>,
 }
 
-/// Pasta para `--ffmpeg-location`, apenas quando o `ffmpeg` é o gerenciado.
-pub fn ffmpeg_location() -> Option<PathBuf> {
-    managed("ffmpeg").and_then(|path| path.parent().map(Path::to_path_buf))
+/// Resolve os caminhos atuais do `yt-dlp` e da pasta do `ffmpeg` gerenciado.
+#[must_use]
+pub fn resolve_paths() -> ToolPaths {
+    ToolPaths {
+        yt_dlp: managed("yt-dlp").unwrap_or_else(|| PathBuf::from("yt-dlp")),
+        ffmpeg_dir: managed("ffmpeg").and_then(|path| path.parent().map(Path::to_path_buf)),
+    }
 }
 
 fn client() -> Result<Client> {

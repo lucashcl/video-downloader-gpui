@@ -11,11 +11,12 @@ use std::time::Duration;
 use gpui_kit::RenderImage;
 
 use anyhow::{Context, Result, bail, ensure};
+use reqwest::Url;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::instance::ActivationServer;
-use crate::media::{self, Update};
+use crate::media::{self, DownloadSpec, Update};
 use crate::model::{
     Choice, DefaultQuality, Download, FileState, Filter, Format, Metadata, Preview, Settings,
     Status, now, video_url, youtube_thumbnail,
@@ -25,6 +26,92 @@ use crate::tools::{self, Job, ToolsStatus};
 
 const QUEUE_LIMIT: usize = 64;
 const PAGE_SIZE: usize = 25;
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Serviços externos injetáveis do worker, permitindo testes determinísticos da fila.
+trait WorkerServices: Send + Sync + 'static {
+    fn download(
+        &self,
+        spec: DownloadSpec,
+        concurrent_fragments: usize,
+        notify: Box<dyn Fn(Update) + Send + Sync>,
+        cancel: oneshot::Receiver<()>,
+    ) -> BoxFuture<Result<Option<PathBuf>>>;
+
+    fn metadata(
+        &self,
+        url: Url,
+        formats: bool,
+        cancel: oneshot::Receiver<()>,
+    ) -> BoxFuture<Result<Metadata>>;
+
+    fn load_thumbnail(&self, url: String) -> BoxFuture<Result<Arc<RenderImage>>>;
+
+    fn run_tools(
+        &self,
+        job: Job,
+        progress: Box<dyn Fn(String) + Send + Sync>,
+    ) -> BoxFuture<tools::Outcome>;
+
+    fn apply_staged_tool(&self) -> Result<bool>;
+
+    fn open_folder(&self, folder: PathBuf) -> Result<()>;
+}
+
+struct LiveServices {
+    http: reqwest::Client,
+}
+
+impl WorkerServices for LiveServices {
+    fn download(
+        &self,
+        spec: DownloadSpec,
+        concurrent_fragments: usize,
+        notify: Box<dyn Fn(Update) + Send + Sync>,
+        cancel: oneshot::Receiver<()>,
+    ) -> BoxFuture<Result<Option<PathBuf>>> {
+        let tools = tools::resolve_paths();
+        Box::pin(async move {
+            media::download(&spec, concurrent_fragments, &tools, notify, async {
+                let _ = cancel.await;
+            })
+            .await
+        })
+    }
+
+    fn metadata(
+        &self,
+        url: Url,
+        formats: bool,
+        cancel: oneshot::Receiver<()>,
+    ) -> BoxFuture<Result<Metadata>> {
+        let http = self.http.clone();
+        let tools = tools::resolve_paths();
+        Box::pin(async move { media::metadata(&http, &url, formats, &tools, cancel).await })
+    }
+
+    fn load_thumbnail(&self, url: String) -> BoxFuture<Result<Arc<RenderImage>>> {
+        let http = self.http.clone();
+        Box::pin(async move { crate::thumbnail::load(&http, &url).await })
+    }
+
+    fn run_tools(
+        &self,
+        job: Job,
+        progress: Box<dyn Fn(String) + Send + Sync>,
+    ) -> BoxFuture<tools::Outcome> {
+        Box::pin(async move { tools::run(job, progress).await })
+    }
+
+    fn apply_staged_tool(&self) -> Result<bool> {
+        tools::apply_staged()
+    }
+
+    fn open_folder(&self, folder: PathBuf) -> Result<()> {
+        open::that_detached(folder).context("Não foi possível abrir a pasta.")
+    }
+}
 
 type Thumbnails = BTreeMap<String, Option<Arc<RenderImage>>>;
 
@@ -181,11 +268,12 @@ enum Event {
 struct Queue {
     download_slots: usize,
     store: Store,
-    http: reqwest::Client,
+    services: Arc<dyn WorkerServices>,
     settings: Settings,
     jobs: BTreeMap<i64, Download>,
     running: BTreeMap<i64, Option<oneshot::Sender<()>>>,
     preview_cancel: Option<oneshot::Sender<()>>,
+    active_previews: usize,
     thumbnail_tasks: BTreeSet<String>,
     progress: mpsc::Sender<(i64, Update)>,
     download_tasks: JoinSet<Event>,
@@ -198,22 +286,47 @@ struct Queue {
 }
 
 async fn run(
+    database: (Store, Settings),
+    requests: mpsc::Receiver<Request>,
+    updates: &watch::Sender<Arc<Snapshot>>,
+    stop: oneshot::Receiver<()>,
+    download_slots: usize,
+) -> Result<()> {
+    let services: Arc<dyn WorkerServices> = Arc::new(LiveServices {
+        http: media::http_client()?,
+    });
+    run_with_services(
+        database,
+        requests,
+        updates,
+        stop,
+        download_slots,
+        services,
+        true,
+    )
+    .await
+}
+
+async fn run_with_services(
     (store, settings): (Store, Settings),
     mut requests: mpsc::Receiver<Request>,
     updates: &watch::Sender<Arc<Snapshot>>,
     mut stop: oneshot::Receiver<()>,
     download_slots: usize,
+    services: Arc<dyn WorkerServices>,
+    enable_tools_check: bool,
 ) -> Result<()> {
     let (progress, mut inbox) = mpsc::channel(64);
     let (tools_progress, mut tools_inbox) = mpsc::channel(16);
     let mut queue = Queue {
         download_slots,
         store,
-        http: media::http_client()?,
+        services,
         settings: settings.clone(),
         jobs: BTreeMap::new(),
         running: BTreeMap::new(),
         preview_cancel: None,
+        active_previews: 0,
         thumbnail_tasks: BTreeSet::new(),
         progress,
         download_tasks: JoinSet::new(),
@@ -265,7 +378,7 @@ async fn run(
                     break Err(error);
                 }
             },
-            _ = tools_check.tick() => queue.start_tools(Job::Detect {
+            _ = tools_check.tick(), if enable_tools_check => queue.start_tools(Job::Detect {
                 auto_update: queue.settings.auto_update,
             }),
             Some(text) = tools_inbox.recv() => {
@@ -389,9 +502,9 @@ impl Queue {
         for url in to_fetch {
             self.thumbnail_tasks.insert(url.clone());
             thumbnails.insert(url.clone(), None);
-            let http = self.http.clone();
+            let services = Arc::clone(&self.services);
             self.background_tasks.spawn(async move {
-                let image = crate::thumbnail::load(&http, &url).await.ok();
+                let image = services.load_thumbnail(url.clone()).await.ok();
                 Event::Thumbnail(url, image)
             });
         }
@@ -507,22 +620,27 @@ impl Queue {
         self.tools_busy = true;
         self.snapshot.tools.busy = Some("Verificando ferramentas…".into());
         let progress = self.tools_progress.clone();
+        let services = Arc::clone(&self.services);
         self.background_tasks.spawn(async move {
             Event::Tools(
-                tools::run(job, |text| {
-                    let _ = progress.try_send(text);
-                })
-                .await,
+                services
+                    .run_tools(
+                        job,
+                        Box::new(move |text| {
+                            let _ = progress.try_send(text);
+                        }),
+                    )
+                    .await,
             )
         });
     }
 
     /// Troca o `yt-dlp` quando nenhum processo dele está em uso.
     fn apply_staged_update(&mut self) {
-        if !self.staged_update || !self.running.is_empty() || self.preview_cancel.is_some() {
+        if !self.staged_update || !self.running.is_empty() || self.active_previews > 0 {
             return;
         }
-        match tools::apply_staged() {
+        match self.services.apply_staged_tool() {
             Ok(true) => {
                 self.staged_update = false;
                 self.snapshot.tools.message = Some("yt-dlp atualizado.".into());
@@ -653,21 +771,23 @@ impl Queue {
                 item.status = Status::Running;
             }
             let (cancel, cancelled) = oneshot::channel();
-            self.running.insert(job.id, Some(cancel));
+            let job_id = job.id;
+            let spec = DownloadSpec::from(&job);
+            self.running.insert(job_id, Some(cancel));
             let progress = self.progress.clone();
+            let services = Arc::clone(&self.services);
             self.download_tasks.spawn(async move {
-                let result = media::download(
-                    &job,
-                    concurrent_fragments,
-                    |update| {
-                        let _ = progress.try_send((job.id, update));
-                    },
-                    async {
-                        let _ = cancelled.await;
-                    },
-                )
-                .await;
-                Event::Finished(job.id, result)
+                let result = services
+                    .download(
+                        spec,
+                        concurrent_fragments,
+                        Box::new(move |update| {
+                            let _ = progress.try_send((job_id, update));
+                        }),
+                        cancelled,
+                    )
+                    .await;
+                Event::Finished(job_id, result)
             });
         }
         Ok(())
@@ -697,10 +817,12 @@ impl Queue {
             self.snapshot.preview = Some((raw.clone(), Preview::Loading));
             let (cancel, cancelled) = oneshot::channel();
             self.preview_cancel = Some(cancel);
-            let http = self.http.clone();
+            self.active_previews += 1;
+            let services = Arc::clone(&self.services);
             self.background_tasks.spawn(async move {
-                let info = media::metadata(&http, &url, formats, cancelled).await;
-                Event::Preview(raw, url.into(), info)
+                let url_str: String = url.as_str().to_owned();
+                let info = services.metadata(url, formats, cancelled).await;
+                Event::Preview(raw, url_str, info)
             });
         }
         Ok(())
@@ -761,6 +883,7 @@ impl Queue {
                 self.apply_staged_update();
             }
             Event::Preview(raw, url, result) => {
+                self.active_previews = self.active_previews.saturating_sub(1);
                 let current = self
                     .snapshot
                     .preview
@@ -837,7 +960,7 @@ impl Queue {
             }
         };
         let folder = path.parent().context("Pasta de saída inválida.")?;
-        open::that_detached(folder).context("Não foi possível abrir a pasta.")
+        self.services.open_folder(folder.to_path_buf())
     }
 
     async fn remove(&mut self, id: i64, delete_file: bool) -> Result<()> {
@@ -915,5 +1038,508 @@ mod tests {
         let removed = prev.removed_thumbnails(&next);
         assert_eq!(removed.len(), 1);
         assert!(Arc::ptr_eq(&removed[0], &evicted));
+    }
+
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Mutex;
+
+    struct FakeServices {
+        downloads: Mutex<BTreeMap<i64, oneshot::Sender<Result<Option<PathBuf>>>>>,
+        download_results: Mutex<VecDeque<Result<Option<PathBuf>>>>,
+        previews: Mutex<BTreeMap<String, oneshot::Sender<Result<Metadata>>>>,
+        tools_outcomes: Mutex<VecDeque<tools::Outcome>>,
+        tools_jobs: Mutex<Vec<Job>>,
+        staged_applied: AtomicUsize,
+        started_notify: tokio::sync::Notify,
+    }
+
+    impl FakeServices {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                downloads: Mutex::new(BTreeMap::new()),
+                download_results: Mutex::new(VecDeque::new()),
+                previews: Mutex::new(BTreeMap::new()),
+                tools_outcomes: Mutex::new(VecDeque::new()),
+                tools_jobs: Mutex::new(Vec::new()),
+                staged_applied: AtomicUsize::new(0),
+                started_notify: tokio::sync::Notify::new(),
+            })
+        }
+
+        async fn finish_download(&self, id: i64, outcome: Result<Option<PathBuf>>) -> Result<()> {
+            loop {
+                if let Some(tx) = self.downloads.lock().await.remove(&id) {
+                    let _ = tx.send(outcome);
+                    return Ok(());
+                }
+                self.started_notify.notified().await;
+            }
+        }
+
+        async fn finish_preview(&self, url: &str, outcome: Result<Metadata>) -> Result<()> {
+            loop {
+                if let Some(tx) = self.previews.lock().await.remove(url) {
+                    let _ = tx.send(outcome);
+                    return Ok(());
+                }
+                self.started_notify.notified().await;
+            }
+        }
+    }
+
+    impl WorkerServices for FakeServices {
+        fn download(
+            &self,
+            spec: DownloadSpec,
+            _concurrent_fragments: usize,
+            _notify: Box<dyn Fn(Update) + Send + Sync>,
+            cancel: oneshot::Receiver<()>,
+        ) -> BoxFuture<Result<Option<PathBuf>>> {
+            let queued = self
+                .download_results
+                .try_lock()
+                .ok()
+                .and_then(|mut q| q.pop_front());
+            if let Some(result) = queued {
+                return Box::pin(async move { result });
+            }
+            let (tx, rx) = oneshot::channel();
+            // Store sender before awaiting so the test can deterministically resolve or cancel it.
+            let id = spec.id;
+            let this_downloads = self.downloads.try_lock();
+            if let Ok(mut map) = this_downloads {
+                map.insert(id, tx);
+                self.started_notify.notify_waiters();
+                Box::pin(async move {
+                    tokio::select! {
+                        _ = cancel => Ok(None),
+                        outcome = rx => outcome.unwrap_or(Ok(None)),
+                    }
+                })
+            } else {
+                Box::pin(async move { Ok(None) })
+            }
+        }
+
+        fn metadata(
+            &self,
+            url: Url,
+            _formats: bool,
+            cancel: oneshot::Receiver<()>,
+        ) -> BoxFuture<Result<Metadata>> {
+            let (tx, rx) = oneshot::channel();
+            if let Ok(mut map) = self.previews.try_lock() {
+                map.insert(url.as_str().to_owned(), tx);
+                self.started_notify.notify_waiters();
+            }
+            Box::pin(async move {
+                tokio::select! {
+                    _ = cancel => bail!("Consulta cancelada."),
+                    outcome = rx => outcome.unwrap_or_else(|_| Err(anyhow::anyhow!("cancelado"))),
+                }
+            })
+        }
+
+        fn load_thumbnail(&self, _url: String) -> BoxFuture<Result<Arc<RenderImage>>> {
+            Box::pin(async { bail!("sem miniatura em teste") })
+        }
+
+        fn run_tools(
+            &self,
+            job: Job,
+            _progress: Box<dyn Fn(String) + Send + Sync>,
+        ) -> BoxFuture<tools::Outcome> {
+            if let Ok(mut jobs) = self.tools_jobs.try_lock() {
+                jobs.push(job);
+            }
+            let outcome = self
+                .tools_outcomes
+                .try_lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(tools::Outcome {
+                    status: ToolsStatus {
+                        checked: true,
+                        ..ToolsStatus::default()
+                    },
+                    staged: false,
+                });
+            Box::pin(async move { outcome })
+        }
+
+        fn apply_staged_tool(&self) -> Result<bool> {
+            self.staged_applied.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+
+        fn open_folder(&self, _folder: PathBuf) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Harness {
+        _temp: tempfile::TempDir,
+        requests: mpsc::Sender<Request>,
+        snapshots: watch::Receiver<Arc<Snapshot>>,
+        stop: Option<oneshot::Sender<()>>,
+        worker: tokio::task::JoinHandle<Result<()>>,
+        services: Arc<FakeServices>,
+    }
+
+    impl Harness {
+        fn start(download_slots: usize) -> Result<Self> {
+            Self::start_with_setup(download_slots, |_| Ok(()))
+        }
+
+        fn start_with_setup(
+            download_slots: usize,
+            setup: impl FnOnce(&Store) -> Result<()>,
+        ) -> Result<Self> {
+            let temp = tempfile::tempdir()?;
+            let data = temp.path().join("data");
+            let config = temp.path().join("config");
+            let folder = temp.path().join("downloads");
+            let (store, settings) = Store::open_at(&data, &config, folder)?;
+            setup(&store)?;
+
+            let services = FakeServices::new();
+            let (requests, pending) = mpsc::channel(32);
+            let (updates, snapshots) = watch::channel(Arc::new(Snapshot::default()));
+            let (stop, shutdown) = oneshot::channel();
+            let svc: Arc<dyn WorkerServices> = Arc::clone(&services) as Arc<dyn WorkerServices>;
+            let worker = tokio::spawn(async move {
+                run_with_services(
+                    (store, settings),
+                    pending,
+                    &updates,
+                    shutdown,
+                    download_slots,
+                    svc,
+                    false,
+                )
+                .await
+            });
+            Ok(Self {
+                _temp: temp,
+                requests,
+                snapshots,
+                stop: Some(stop),
+                worker,
+                services,
+            })
+        }
+
+        async fn wait_for(
+            &mut self,
+            predicate: impl Fn(&Snapshot) -> bool,
+        ) -> Result<Arc<Snapshot>> {
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                self.snapshots.wait_for(|snapshot| predicate(snapshot)),
+            )
+            .await
+            .context("Tempo esgotado aguardando snapshot.")??;
+            Ok(Arc::clone(&result))
+        }
+
+        async fn shutdown(mut self) -> Result<()> {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            tokio::time::timeout(Duration::from_secs(5), self.worker)
+                .await
+                .context("Tempo esgotado no encerramento do worker.")???;
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn respects_slot_limit_and_advances_pending_downloads() -> Result<()> {
+        let mut harness = Harness::start(1)?;
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/1".into(),
+                Format::Video.into(),
+            ))
+            .await?;
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/2".into(),
+                Format::Audio.into(),
+            ))
+            .await?;
+
+        let queued = harness.wait_for(|s| s.active.len() == 2).await?;
+        assert!(matches!(queued.active[0].status, Status::Running));
+        assert!(matches!(queued.active[1].status, Status::Pending));
+
+        let first_id = queued.active[0].id;
+        let second_id = queued.active[1].id;
+        harness
+            .services
+            .finish_download(first_id, Ok(Some(PathBuf::from("/tmp/1.mp4"))))
+            .await?;
+
+        let advanced = harness
+            .wait_for(|s| {
+                s.active.len() == 1
+                    && s.active[0].id == second_id
+                    && matches!(s.active[0].status, Status::Running)
+                    && s.history.len() == 1
+            })
+            .await?;
+        assert!(matches!(advanced.history[0].status, Status::Completed(_)));
+        assert_eq!(advanced.history_counts, (1, 1, 0));
+
+        harness
+            .services
+            .finish_download(second_id, Ok(Some(PathBuf::from("/tmp/2.mp3"))))
+            .await?;
+        let done = harness
+            .wait_for(|s| s.active.is_empty() && s.history.len() == 2)
+            .await?;
+        assert_eq!(done.history_counts, (2, 2, 0));
+        harness.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn cancels_pending_immediately_and_signals_running_download() -> Result<()> {
+        let mut harness = Harness::start(1)?;
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/run".into(),
+                Format::Video.into(),
+            ))
+            .await?;
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/wait".into(),
+                Format::Video.into(),
+            ))
+            .await?;
+
+        let queued = harness.wait_for(|s| s.active.len() == 2).await?;
+        let running_id = queued.active[0].id;
+        let pending_id = queued.active[1].id;
+
+        harness.requests.send(Request::Cancel(pending_id)).await?;
+        let after_pending = harness
+            .wait_for(|s| s.active.len() == 1 && s.history.len() == 1)
+            .await?;
+        assert_eq!(after_pending.history[0].id, pending_id);
+        assert!(matches!(after_pending.history[0].status, Status::Cancelled));
+
+        harness.requests.send(Request::Cancel(running_id)).await?;
+        let after_running = harness
+            .wait_for(|s| s.active.is_empty() && s.history.len() == 2)
+            .await?;
+        assert!(
+            after_running
+                .history
+                .iter()
+                .all(|item| matches!(item.status, Status::Cancelled))
+        );
+        harness.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_active_link_and_allows_retry_after_failure() -> Result<()> {
+        let mut harness = Harness::start(2)?;
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/dup".into(),
+                Format::Video.into(),
+            ))
+            .await?;
+        let first = harness.wait_for(|s| s.active.len() == 1).await?;
+        let id = first.active[0].id;
+
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/dup".into(),
+                Format::Video.into(),
+            ))
+            .await?;
+        let dup_notice = harness.wait_for(|s| s.notice.is_some()).await?;
+        assert!(
+            dup_notice
+                .notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("já está na fila"))
+        );
+
+        harness
+            .services
+            .finish_download(id, Err(anyhow::anyhow!("falha simulada")))
+            .await?;
+        let failed = harness
+            .wait_for(|s| s.active.is_empty() && s.history_counts == (1, 0, 1))
+            .await?;
+        assert!(matches!(failed.history[0].status, Status::Failed(_)));
+
+        harness.requests.send(Request::Retry(id)).await?;
+        let retried = harness
+            .wait_for(|s| s.active.len() == 1 && s.active[0].id == id)
+            .await?;
+        assert!(matches!(retried.active[0].status, Status::Running));
+        harness
+            .services
+            .finish_download(id, Ok(Some(PathBuf::from("/tmp/dup.mp4"))))
+            .await?;
+        let completed = harness
+            .wait_for(|s| s.active.is_empty() && s.history_counts == (1, 1, 0))
+            .await?;
+        assert!(matches!(completed.history[0].status, Status::Completed(_)));
+        harness.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn preview_replaces_inflight_lookup_and_ignores_stale_result() -> Result<()> {
+        let mut harness = Harness::start(2)?;
+        harness
+            .requests
+            .send(Request::Preview("https://example.org/a".into()))
+            .await?;
+        harness
+            .wait_for(|s| matches!(&s.preview, Some((url, Preview::Loading)) if url == "https://example.org/a"))
+            .await?;
+
+        harness
+            .requests
+            .send(Request::Preview("https://example.org/b".into()))
+            .await?;
+        harness
+            .wait_for(|s| matches!(&s.preview, Some((url, Preview::Loading)) if url == "https://example.org/b"))
+            .await?;
+
+        harness
+            .services
+            .finish_preview(
+                "https://example.org/b",
+                Ok(Metadata {
+                    title: "Vídeo B".into(),
+                    author: None,
+                    thumbnail_url: None,
+                    duration: Some(42.),
+                    qualities: None,
+                    height: None,
+                }),
+            )
+            .await?;
+        let ready = harness
+            .wait_for(|s| matches!(&s.preview, Some((url, Preview::Ready(_))) if url == "https://example.org/b"))
+            .await?;
+        assert!(matches!(
+            &ready.preview,
+            Some((_, Preview::Ready(info))) if info.title.as_ref() == "Vídeo B"
+        ));
+        harness.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn applies_staged_tool_update_only_when_idle() -> Result<()> {
+        let mut harness = Harness::start(1)?;
+        harness
+            .services
+            .tools_outcomes
+            .lock()
+            .await
+            .push_back(tools::Outcome {
+                status: ToolsStatus {
+                    checked: true,
+                    ..ToolsStatus::default()
+                },
+                staged: true,
+            });
+
+        harness
+            .requests
+            .send(Request::Enqueue(
+                "https://example.org/busy".into(),
+                Format::Video.into(),
+            ))
+            .await?;
+        let running = harness.wait_for(|s| s.active.len() == 1).await?;
+        let id = running.active[0].id;
+
+        harness.requests.send(Request::CheckToolUpdates).await?;
+        harness
+            .wait_for(|s| s.tools.checked && s.tools.busy.is_none())
+            .await?;
+        assert_eq!(harness.services.staged_applied.load(Ordering::Relaxed), 0);
+
+        harness
+            .services
+            .finish_download(id, Ok(Some(PathBuf::from("/tmp/busy.mp4"))))
+            .await?;
+        harness
+            .wait_for(|s| s.active.is_empty() && s.tools.busy.is_none() && s.tools.checked)
+            .await?;
+        assert_eq!(harness.services.staged_applied.load(Ordering::Relaxed), 1);
+        let jobs = harness.services.tools_jobs.lock().await.clone();
+        assert_eq!(jobs, [Job::CheckNow, Job::Detect { auto_update: false }]);
+        harness.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn filter_and_load_more_preserve_history_counts_and_paginate() -> Result<()> {
+        let mut harness = Harness::start_with_setup(2, |store| {
+            for index in 0..30_i64 {
+                let status = if index % 3 == 0 {
+                    Status::Failed("erro".into())
+                } else {
+                    Status::Completed(PathBuf::from(format!("/nonexistent/{index}.mp4")))
+                };
+                let mut item = Download {
+                    id: 0,
+                    url: format!("https://example.org/item-{index}").into(),
+                    format: Format::Video,
+                    folder: std::path::Path::new("/tmp").into(),
+                    title: Some(format!("Vídeo {index}").into()),
+                    thumbnail_url: None,
+                    status,
+                    progress: 0,
+                    created_at: Some(index),
+                    finished_at: Some(1_000 + index),
+                    duration: None,
+                    speed: None,
+                    eta: None,
+                    file: FileState::Unknown,
+                    max_height: None,
+                    subtitles: false,
+                    height: None,
+                };
+                item.id = store.insert(&item)?;
+                store.update(&item)?;
+            }
+            Ok(())
+        })?;
+
+        let initial = harness.wait_for(|s| s.history.len() == PAGE_SIZE).await?;
+        assert!(initial.more);
+        assert_eq!(initial.history_counts, (30, 20, 10));
+
+        harness.requests.send(Request::LoadMore).await?;
+        let expanded = harness.wait_for(|s| s.history.len() == 30).await?;
+        assert!(!expanded.more);
+        assert_eq!(expanded.history_counts, (30, 20, 10));
+
+        harness
+            .requests
+            .send(Request::Filter(Filter::Failed, String::new()))
+            .await?;
+        let failed = harness
+            .wait_for(|s| s.filter == Filter::Failed && s.history.len() == 10)
+            .await?;
+        assert!(!failed.more);
+        assert_eq!(failed.history_counts, (30, 20, 10));
+        harness.shutdown().await
     }
 }
