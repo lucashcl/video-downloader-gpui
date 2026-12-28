@@ -9,7 +9,6 @@ pub mod theme;
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -23,12 +22,11 @@ use gpui_kit::{
 use tokio::sync::{mpsc, watch};
 
 use self::components::{app_icon, card, column, icon_button};
-use self::details::DownloadDetails;
 use self::downloads::ListEntry;
 use self::settings::SaveStatus;
 use self::theme::{BACKGROUND, BORDER, RAIL, TEXT};
 use crate::assets::AppIcon;
-use crate::model::{Choice, FILTERS_FROM, Filter, Format, Settings};
+use crate::model::{Choice, Format, Settings};
 use crate::worker::{Request, Snapshot};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,20 +41,18 @@ pub struct Desktop {
     /// Resolução escolhida na prévia, junto do link a que se refere.
     quality: Option<(String, u32)>,
     subtitles: bool,
-    filter: Filter,
     url: Entity<InputState>,
     /// Resultado em cache de `video_url(&link).is_ok()`, atualizado quando o campo de URL muda.
     link_valid: bool,
-    search: Entity<InputState>,
     list_state: ListState,
     list_entries: Vec<ListEntry>,
+    /// Download finalizado com os detalhes abertos na lista.
+    expanded: Option<i64>,
     visible_range: Range<usize>,
     reported_thumbnails: Vec<Arc<str>>,
     settings_scroll: ScrollHandle,
     /// Consulta de metadados agendada após uma pausa na digitação.
     preview_task: Option<Task<()>>,
-    /// Consulta de busca agendada após uma pausa na digitação.
-    search_task: Option<Task<()>>,
     /// Limite do snapshot para o qual um `LoadMore` já foi enviado.
     loading_more_limit: Option<usize>,
     /// Configurações salvas otimistamente até o worker avançar `snapshot.saves`.
@@ -69,13 +65,11 @@ pub struct Desktop {
     snapshot: Arc<Snapshot>,
     feedback: Option<String>,
     dismissed_notice: Option<u64>,
-    details: Option<DownloadDetails>,
-    details_focus: FocusHandle,
     preview_focus: FocusHandle,
     save_status: Option<SaveStatus>,
     /// Esconde o "Salvo" depois de alguns segundos.
     save_timer: Option<Task<()>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 3],
     _updates: Task<()>,
 }
 
@@ -87,10 +81,9 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Self {
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("Cole o link do vídeo aqui"));
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar"));
         let folder = cx.new(|cx| InputState::new(window, cx));
         let parallel = cx.new(|cx| InputState::new(window, cx));
-        let subscriptions = Self::subscriptions(&url, &search, &folder, &parallel, window, cx);
+        let subscriptions = Self::subscriptions(&url, &folder, &parallel, window, cx);
         let list_state = ListState::new(0, ListAlignment::Top, px(240.));
         list_state.set_scroll_handler(cx.listener(|view, event: &ListScrollEvent, _, cx| {
             view.visible_range = event.visible_range.clone();
@@ -117,17 +110,15 @@ impl Desktop {
             format: Format::Video,
             quality: None,
             subtitles: false,
-            filter: Filter::All,
             url,
             link_valid: false,
-            search,
             list_state,
             list_entries: Vec::new(),
+            expanded: None,
             visible_range: 0..16,
             reported_thumbnails: Vec::new(),
             settings_scroll: ScrollHandle::new(),
             preview_task: None,
-            search_task: None,
             loading_more_limit: None,
             pending_settings: None,
             folder,
@@ -137,8 +128,6 @@ impl Desktop {
             snapshot: Arc::new(Snapshot::default()),
             feedback: None,
             dismissed_notice: None,
-            details: None,
-            details_focus: cx.focus_handle(),
             preview_focus: cx.focus_handle(),
             save_status: None,
             save_timer: None,
@@ -153,8 +142,6 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let filter_or_query_changed =
-            snapshot.filter != self.snapshot.filter || snapshot.query != self.snapshot.query;
         if self.snapshot.settings.is_none()
             && let Some(settings) = &snapshot.settings
         {
@@ -181,7 +168,6 @@ impl Desktop {
             self.pending_settings = None;
         }
         if !snapshot.more
-            || filter_or_query_changed
             || self
                 .loading_more_limit
                 .is_some_and(|limit| snapshot.limit != limit)
@@ -197,25 +183,23 @@ impl Desktop {
         let link = self.link(cx);
         let was_previewing = self.page == Page::Downloads && self.preview_of(&link).is_some();
         self.snapshot = snapshot;
-        self.rebuild_list_entries(filter_or_query_changed);
+        self.rebuild_list_entries();
         let is_previewing = self.page == Page::Downloads && self.preview_of(&link).is_some();
         if !was_previewing && is_previewing {
             self.preview_focus.focus(window, cx);
         }
-        self.reset_empty_filter(window, cx);
         cx.notify();
     }
 
-    /// Link, busca e configurações. As configurações se salvam sozinhas: texto ao confirmar
+    /// Link e configurações. As configurações se salvam sozinhas: texto ao confirmar
     /// ou sair do campo, o resto na hora.
     fn subscriptions(
         url: &Entity<InputState>,
-        search: &Entity<InputState>,
         folder: &Entity<InputState>,
         parallel: &Entity<InputState>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> [Subscription; 4] {
+    ) -> [Subscription; 3] {
         [
             cx.subscribe_in(
                 url,
@@ -224,33 +208,6 @@ impl Desktop {
                     InputEvent::PressEnter { .. } => view.start_download(window, cx),
                     InputEvent::Change => view.schedule_preview(window, cx),
                     InputEvent::Focus | InputEvent::Blur => cx.notify(),
-                },
-            ),
-            cx.subscribe_in(
-                search,
-                window,
-                |view, input, event: &InputEvent, window, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        let query = input.read(cx).value().to_string();
-                        if query == view.snapshot.query {
-                            view.search_task = None;
-                        } else if query.is_empty() {
-                            view.search_task = None;
-                            view.send(Request::Filter(view.filter, query), cx);
-                        } else {
-                            view.search_task = Some(cx.spawn_in(window, async move |view, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(180))
-                                    .await;
-                                let _ = view.update(cx, |view, cx| {
-                                    let current = view.search.read(cx).value().to_string();
-                                    if current == query && current != view.snapshot.query {
-                                        view.send(Request::Filter(view.filter, query), cx);
-                                    }
-                                });
-                            }));
-                        }
-                    }
                 },
             ),
             cx.subscribe_in(
@@ -297,47 +254,6 @@ impl Desktop {
         self.feedback.is_none()
     }
 
-    /// Quantos downloads cada filtro mostra, sem considerar a busca.
-    pub(super) fn count(&self, filter: Filter) -> usize {
-        let active = self.snapshot.active.len();
-        let (finished, completed, failed) = self.snapshot.history_counts;
-        match filter {
-            Filter::All => finished + active,
-            Filter::Active => active,
-            Filter::Completed => completed,
-            Filter::Failed => failed,
-        }
-    }
-
-    pub(super) fn shows_filters(&self) -> bool {
-        self.count(Filter::All) >= FILTERS_FROM
-    }
-
-    /// Volta para "Todos" quando o filtro ativo fica vazio, e limpa a busca quando a linha de
-    /// filtros some, para a lista nunca ficar presa num filtro que não aparece.
-    fn reset_empty_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ready() {
-            return;
-        }
-        let hidden = !self.shows_filters();
-        let mut query = self.snapshot.query.clone();
-        if hidden && !query.is_empty() {
-            query.clear();
-            self.search_task = None;
-            self.search
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        let filter = self
-            .filter
-            .or_all(self.count(Filter::All), self.count(self.filter));
-        if filter != self.snapshot.filter || query != self.snapshot.query {
-            self.filter = filter;
-            self.search_task = None;
-            self.rebuild_list_entries(true);
-            self.send(Request::Filter(filter, query), cx);
-        }
-    }
-
     pub(super) fn current_settings(&self) -> Option<&Settings> {
         self.pending_settings
             .as_ref()
@@ -376,28 +292,38 @@ impl Desktop {
         }
     }
 
-    pub(super) fn copy_link(&mut self, url: String, cx: &mut Context<Self>) {
+    pub(super) fn copy_download_link(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(url) = self.find_download(id).map(|item| item.url.to_string()) else {
+            return;
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(url));
         self.feedback = Some("Link copiado.".into());
         cx.notify();
     }
 
-    pub(super) fn redownload(
-        &mut self,
-        id: i64,
-        url: String,
-        choice: Choice,
-        completed: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// Baixa de novo com as mesmas escolhas. Um arquivo concluído continua na lista; os
+    /// demais registros são reaproveitados.
+    pub(super) fn redownload(&mut self, id: i64, completed: bool, cx: &mut Context<Self>) {
         if !self.ready() {
             return;
         }
-        if completed {
-            self.send(Request::Enqueue(url, choice), cx);
-        } else {
+        if !completed {
             self.send(Request::Retry(id), cx);
+            return;
         }
+        let Some((url, choice)) = self.find_download(id).map(|item| {
+            (
+                item.url.to_string(),
+                Choice {
+                    format: item.format,
+                    max_height: item.max_height,
+                    subtitles: item.subtitles,
+                },
+            )
+        }) else {
+            return;
+        };
+        self.send(Request::Enqueue(url, choice), cx);
     }
 
     pub(super) fn confirm(
@@ -471,9 +397,6 @@ impl Render for Desktop {
                 layout.when_some(self.preview_of(link), |layout, preview| {
                     layout.child(self.preview_modal(link, preview, cx))
                 })
-            })
-            .when_some(self.details.as_ref(), |layout, details| {
-                layout.child(self.details_modal(details, cx))
             })
     }
 }

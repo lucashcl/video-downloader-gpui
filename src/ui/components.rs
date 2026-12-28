@@ -30,8 +30,7 @@ pub(super) fn shared_cow(text: Cow<'static, str>) -> SharedString {
 
 pub(super) fn progress_bar(progress: u8) -> Div {
     div()
-        .my(px(2.))
-        .h(px(4.))
+        .h(px(6.))
         .w_full()
         .bg(rgb(SELECTED))
         .rounded_full()
@@ -56,21 +55,22 @@ struct ThumbnailStyle {
     play_color: u32,
 }
 
-/// Miniatura compacta 96×54 (16:9) da linha de download, com selo de duração.
+/// Miniatura compacta (16:9) da linha de download, com selo de duração.
 pub(super) fn row_thumbnail(
     image: Option<Arc<RenderImage>>,
     duration: Option<f64>,
+    width: f32,
     dimmed: bool,
 ) -> Div {
     thumbnail_with_style(
         image,
         duration,
         ThumbnailStyle {
-            width: 96.,
-            radius: 8.,
+            width,
+            radius: 6.,
             dimmed,
             loading: false,
-            badge_inset: 5.,
+            badge_inset: 4.,
             badge_px: 4.,
             play_size: 16.,
             play_color: OUTLINE,
@@ -200,27 +200,47 @@ pub(super) fn pill_tag(label: &'static str, tone: u32) -> Tag {
         .child(label)
 }
 
+/// Linha de detalhe: rótulo numa coluna fixa e valor ao lado, quebrando linha se preciso.
 pub(super) fn detail_row(label: &'static str, value: impl Into<SharedString>) -> Div {
-    column()
-        .gap_0()
-        .child(muted(label))
-        .child(div().truncate().child(value.into()))
+    div()
+        .flex()
+        .gap_4()
+        .text_sm()
+        .child(
+            div()
+                .flex_shrink_0()
+                .w(px(64.))
+                .text_color(rgb(OUTLINE))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value.into()))
 }
 
-/// Rótulo de seção pequeno, em caixa alta.
-pub(super) fn eyebrow(label: &'static str) -> Div {
+/// Título de um grupo de dias na lista.
+pub(super) fn group_header(label: &'static str) -> Div {
     div()
-        .text_xs()
+        .px(px(10.))
+        .pt_3()
+        .pb(px(6.))
+        .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(MUTED))
-        .child(label.to_uppercase())
+        .child(label)
 }
 
-pub(super) fn group_header(label: &'static str, first: bool) -> Div {
-    eyebrow(label)
-        .px(px(10.))
-        .pt(px(if first { 2. } else { 10. }))
-        .pb(px(2.))
+/// Fatos curtos lado a lado, separados por espaço; o que não cabe é cortado.
+pub(super) fn facts(items: impl IntoIterator<Item = SharedString>) -> Div {
+    row()
+        .gap(px(14.))
+        .min_w_0()
+        .overflow_hidden()
+        .text_sm()
+        .text_color(rgb(OUTLINE))
+        .children(
+            items
+                .into_iter()
+                .map(|fact| div().flex_shrink_0().whitespace_nowrap().child(fact)),
+        )
 }
 
 pub(super) fn muted(text: impl Into<SharedString>) -> Div {

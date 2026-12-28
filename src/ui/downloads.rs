@@ -1,42 +1,49 @@
-//! Tela principal de downloads: entrada de link, barra de filtros e lista virtualizada.
+//! Tela principal de downloads: entrada de link e lista virtualizada.
 
 use std::sync::Arc;
 
+use gpui_kit::component::IconName;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, IconName, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Anchor, AnyElement, Context, Div, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, list,
-    px, rgb,
+    Anchor, AnyElement, Context, Div, Focusable, FontWeight, InteractiveElement, IntoElement,
+    ListOffset, ParentElement, Role, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Window, div, list, px, rgb,
 };
 
 use super::components::{
-    Inactive, app_icon, card, column, focused_input_frame, group_header, icon_button, muted,
+    Inactive, app_icon, card, column, facts, focused_input_frame, group_header, icon_button, muted,
     outline_button, primary, progress_bar, row, row_icon_button, row_thumbnail, shared_cow,
     square_button,
 };
-use super::theme::{
-    ACCENT, BORDER, CHIP_HEIGHT, CONTROL_BORDER, CONTROL_HEIGHT, ERROR, MUTED, OUTLINE, SURFACE,
-    TEXT, WARNING,
-};
+use super::theme::{ACCENT, BORDER, CONTROL_HEIGHT, ERROR, OUTLINE, SURFACE, WARNING};
 use super::{Desktop, Page, client_title_bar};
 use crate::assets::AppIcon;
 use crate::format;
-use crate::model::{
-    Choice, Download, FileState, Filter, Format, Status, matches_normalized_query, normalize_query,
-    now,
-};
+use crate::model::{Download, FileState, Format, Status, now};
 use crate::worker::Request;
 
-/// Entrada virtualizada da lista de downloads, recalculada apenas quando o snapshot ou filtro muda.
+/// Largura das miniaturas no bloco de downloads em andamento e no histórico.
+const ACTIVE_THUMBNAIL: f32 = 80.;
+const HISTORY_THUMBNAIL: f32 = 88.;
+/// Espaço em volta e entre as partes de uma linha do histórico.
+const ROW_PADDING: f32 = 10.;
+const ROW_GAP: f32 = 14.;
+
+/// Entrada virtualizada da lista de downloads, recalculada apenas quando o snapshot muda.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListEntry {
-    Header(format::DayGroup, bool),
-    Active(usize, i64),
+    /// Item do bloco em andamento; o primeiro e o último arredondam os cantos do bloco.
+    Active {
+        index: usize,
+        id: i64,
+        first: bool,
+        last: bool,
+    },
+    Header(format::DayGroup),
     History(usize, i64),
     LoadMore,
 }
@@ -49,7 +56,6 @@ impl Desktop {
             .gap_0()
             .child(self.link_entry(link, window, cx))
             .children(self.missing_tools_alert(cx))
-            .children(self.list_toolbar(cx))
             .child(self.download_list(cx))
     }
 
@@ -149,120 +155,43 @@ impl Desktop {
         )
     }
 
-    fn list_toolbar(&self, cx: &Context<Self>) -> Option<Div> {
-        if !self.shows_filters() {
-            return None;
-        }
-        Some(
-            row()
-                .px_5()
-                .pb_4()
-                .gap_2()
-                .flex_wrap()
-                .children(Filter::ALL.into_iter().map(|filter| {
-                    let count = self.count(filter);
-                    let selected = self.filter == filter;
-                    let empty = count == 0 && !selected;
-                    Button::new(SharedString::from(format!("filter-{}", filter.label())))
-                        .outline()
-                        .label(format!("{} · {count}", filter.label()))
-                        .selected(selected)
-                        .rounded_full()
-                        .h(px(CHIP_HEIGHT))
-                        .px_4()
-                        .bg(gpui_kit::transparent_black())
-                        .map(|chip| {
-                            if selected {
-                                chip.border_color(rgb(ACCENT))
-                                    .text_color(rgb(TEXT))
-                                    .bg(Hsla::from(rgb(ACCENT)).opacity(0.14))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            } else if empty {
-                                // Nothing to show: dimmed border, readable text, not clickable.
-                                chip.border_color(rgb(BORDER))
-                            } else {
-                                chip.border_color(rgb(CONTROL_BORDER))
-                                    .text_color(rgb(MUTED))
-                            }
-                        })
-                        .inactive(empty)
-                        .tab_index(0)
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            if view.filter != filter {
-                                view.filter = filter;
-                                view.search_task = None;
-                                view.rebuild_list_entries(true);
-                                let query = view.search.read(cx).value().to_string();
-                                view.send(Request::Filter(filter, query), cx);
-                            }
-                        }))
-                }))
-                .child(div().flex_1())
-                .child(
-                    div().w(px(220.)).child(
-                        Input::new(&self.search)
-                            .prefix(Icon::new(IconName::Search).with_size(px(16.)))
-                            .cleanable(true)
-                            .h(px(CHIP_HEIGHT))
-                            .rounded_full()
-                            .px_4()
-                            .bg(gpui_kit::transparent_black())
-                            .border_color(rgb(CONTROL_BORDER))
-                            .tab_index(0),
-                    ),
-                ),
-        )
-    }
-
-    pub(super) fn rebuild_list_entries(&mut self, reset_scroll: bool) {
-        let query = normalize_query(&self.snapshot.query);
-        let mut active: Vec<(usize, &Download)> = self
-            .snapshot
-            .active
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| {
-                self.filter.accepts(&item.status) && matches_normalized_query(item, &query)
-            })
-            .collect();
+    pub(super) fn rebuild_list_entries(&mut self) {
+        let mut active: Vec<(usize, &Download)> = self.snapshot.active.iter().enumerate().collect();
         active.sort_by_key(|(_, item)| std::cmp::Reverse((item.created_at, item.id)));
 
         let history = &self.snapshot.history;
         let mut entries = Vec::with_capacity(active.len() + history.len() + 5);
-        if !active.is_empty() || !history.is_empty() {
-            let now = now();
-            let offset = self.snapshot.utc_offset;
-            let mut current = None;
-            let mut first_group = true;
-            // In-progress downloads are happening now, so they open the "Hoje" group.
-            for (index, item) in active {
-                let group = format::DayGroup::Today;
-                if current != Some(group) {
-                    current = Some(group);
-                    entries.push(ListEntry::Header(group, first_group));
-                    first_group = false;
-                }
-                entries.push(ListEntry::Active(index, item.id));
+        let last_active = active.len().saturating_sub(1);
+        for (position, (index, item)) in active.into_iter().enumerate() {
+            entries.push(ListEntry::Active {
+                index,
+                id: item.id,
+                first: position == 0,
+                last: position == last_active,
+            });
+        }
+        let now = now();
+        let mut current = None;
+        for (index, item) in history.iter().enumerate() {
+            let group = format::day_group(item.finished_at, now, self.snapshot.utc_offset);
+            if current != Some(group) {
+                current = Some(group);
+                entries.push(ListEntry::Header(group));
             }
-            for (index, item) in history.iter().enumerate() {
-                let group = format::day_group(item.finished_at, now, offset);
-                if current != Some(group) {
-                    current = Some(group);
-                    entries.push(ListEntry::Header(group, first_group));
-                    first_group = false;
-                }
-                entries.push(ListEntry::History(index, item.id));
-            }
-            if self.snapshot.more {
-                entries.push(ListEntry::LoadMore);
-            }
+            entries.push(ListEntry::History(index, item.id));
+        }
+        if self.snapshot.more {
+            entries.push(ListEntry::LoadMore);
+        }
+        // A retried or removed download leaves the history, and its details close with it.
+        if self
+            .expanded
+            .is_some_and(|id| !history.iter().any(|item| item.id == id))
+        {
+            self.expanded = None;
         }
 
-        if reset_scroll {
-            self.list_entries = entries;
-            self.visible_range = 0..16;
-            self.list_state.reset(self.list_entries.len());
-        } else if entries != self.list_entries {
+        if entries != self.list_entries {
             let old = &self.list_entries;
             let prefix = old
                 .iter()
@@ -278,7 +207,16 @@ impl Desktop {
             let old_end = old.len() - suffix;
             let new_count = entries.len() - prefix - suffix;
             self.list_entries = entries;
+            let top = self.list_state.logical_scroll_top();
             self.list_state.splice(prefix..old_end, new_count);
+            // The list keeps its first row in place, which would push a new download above
+            // the visible area. At the top, stay at the top.
+            if top.item_ix == 0 && top.offset_in_item <= px(0.) {
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            }
         }
         self.sync_visible_thumbnails();
     }
@@ -295,9 +233,9 @@ impl Desktop {
         let mut urls: Vec<Arc<str>> = Vec::new();
         for &entry in &self.list_entries[start..end] {
             let item = match entry {
-                ListEntry::Active(idx, _) => self.snapshot.active.get(idx),
+                ListEntry::Active { index, .. } => self.snapshot.active.get(index),
                 ListEntry::History(idx, _) => self.snapshot.history.get(idx),
-                ListEntry::Header(..) | ListEntry::LoadMore => None,
+                ListEntry::Header(_) | ListEntry::LoadMore => None,
             };
             if let Some(url) = item.and_then(|item| item.thumbnail_url.as_ref())
                 && !urls
@@ -318,39 +256,18 @@ impl Desktop {
             if !self.ready() {
                 return div().flex_1().into_any_element();
             }
-            let filtered = self.filter != Filter::All || !self.snapshot.query.trim().is_empty();
-            let message = if filtered {
-                column()
-                    .items_center()
-                    .child(muted("Nenhum download corresponde à busca ou ao filtro."))
-                    .child(
-                        Button::new("clear-filters")
-                            .outline()
-                            .label("Mostrar todos")
-                            .tab_index(0)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.filter = Filter::All;
-                                view.search_task = None;
-                                view.search.update(cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                });
-                                view.rebuild_list_entries(true);
-                                view.send(Request::Filter(Filter::All, String::new()), cx);
-                            })),
-                    )
-            } else {
-                column()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .child("Cole um link acima para começar."),
-                    )
-                    .child(muted(
-                        "Seus downloads aparecem aqui, dos mais recentes aos mais antigos.",
-                    ))
-            };
+            let message = column()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .child("Cole um link acima para começar."),
+                )
+                .child(
+                    muted("Seus downloads aparecem aqui, dos mais recentes aos mais antigos.")
+                        .text_center(),
+                );
             return div()
                 .flex()
                 .flex_1()
@@ -361,7 +278,7 @@ impl Desktop {
                 .into_any_element();
         }
 
-        // 10 px outer padding + 10 px row padding = 20 px, aligning thumbnails with the toolbar.
+        // 10 px outer padding + 10 px row padding = 20 px, aligning thumbnails with the URL field.
         list(
             self.list_state.clone(),
             cx.processor(|view, index, window, cx| view.render_list_entry(index, window, cx)),
@@ -383,27 +300,22 @@ impl Desktop {
         let Some(&entry) = self.list_entries.get(index) else {
             return div().into_any_element();
         };
-        let content = match entry {
-            ListEntry::Header(group, first) => {
-                group_header(group.label(), first).into_any_element()
+        let empty = || div().into_any_element();
+        match entry {
+            ListEntry::Active {
+                index, first, last, ..
+            } => self.snapshot.active.get(index).map_or_else(empty, |item| {
+                self.active_row(item, first, last, cx).into_any_element()
+            }),
+            ListEntry::Header(group) => group_header(group.label()).into_any_element(),
+            ListEntry::History(index, _) => {
+                self.snapshot.history.get(index).map_or_else(empty, |item| {
+                    self.history_row(item, now(), window, cx).into_any_element()
+                })
             }
-            ListEntry::Active(idx, _) => self.snapshot.active.get(idx).map_or_else(
-                || div().into_any_element(),
-                |item| {
-                    self.download_row(item, now(), window, cx)
-                        .into_any_element()
-                },
-            ),
-            ListEntry::History(idx, _) => self.snapshot.history.get(idx).map_or_else(
-                || div().into_any_element(),
-                |item| {
-                    self.download_row(item, now(), window, cx)
-                        .into_any_element()
-                },
-            ),
             ListEntry::LoadMore => row()
                 .justify_center()
-                .pt_2()
+                .pt_3()
                 .child(
                     Button::new("load-more")
                         .outline()
@@ -414,8 +326,7 @@ impl Desktop {
                         })),
                 )
                 .into_any_element(),
-        };
-        div().w_full().pb_1().child(content).into_any_element()
+        }
     }
 
     pub(super) fn request_load_more(&mut self, cx: &mut Context<Self>) {
@@ -425,21 +336,126 @@ impl Desktop {
         }
     }
 
-    fn download_row(
+    /// Abre os detalhes do download, fechando os de outro, ou fecha se já estavam abertos.
+    fn toggle_details(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.expanded.take();
+        if previous != Some(id) {
+            self.expanded = Some(id);
+        }
+        for (index, entry) in self.list_entries.iter().enumerate() {
+            if matches!(entry, ListEntry::History(_, item) if *item == id || previous == Some(*item))
+            {
+                self.list_state.remeasure_items(index..index + 1);
+            }
+        }
+        if self.expanded.is_some() {
+            // The first frame measures the open row; the second can scroll it into view.
+            cx.on_next_frame(window, move |_, window, cx| {
+                cx.on_next_frame(window, move |view, _, cx| view.reveal_details(id, cx));
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn reveal_details(&self, id: i64, cx: &mut Context<Self>) {
+        let position = self
+            .list_entries
+            .iter()
+            .position(|entry| matches!(entry, ListEntry::History(_, item) if *item == id));
+        if let Some(index) = position
+            && self.expanded == Some(id)
+        {
+            self.list_state.scroll_to_reveal_item(index);
+            cx.notify();
+        }
+    }
+
+    /// Item do bloco em andamento, com a barra de progresso e o botão de cancelar.
+    fn active_row(&self, item: &Download, first: bool, last: bool, cx: &Context<Self>) -> Div {
+        let id = item.id;
+        let id_u64 = id.cast_unsigned();
+        let row_group = SharedString::from(format!("active-row-{id}"));
+        let progress = match item.status {
+            Status::Pending => facts(["Na fila".into()]),
+            Status::Cancelling => facts(["Cancelando…".into()]),
+            _ => {
+                let mut parts: Vec<SharedString> = Vec::new();
+                parts.extend(item.speed.and_then(format::speed).map(SharedString::from));
+                parts.extend(
+                    item.eta
+                        .filter(|eta| *eta > 0)
+                        .map(|eta| SharedString::from(format::remaining(eta))),
+                );
+                row()
+                    .gap(px(ROW_GAP))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{}%", item.progress)),
+                    )
+                    .child(facts(parts))
+            }
+        };
+        let content = row()
+            .group(row_group.clone())
+            .gap(px(ROW_GAP))
+            .py(px(10.))
+            .when(!first, |row| row.border_t_1().border_color(rgb(BORDER)))
+            .child(row_thumbnail(
+                self.snapshot.thumbnail(item.thumbnail_url.as_deref()),
+                item.duration,
+                ACTIVE_THUMBNAIL,
+                false,
+            ))
+            .child(
+                column()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(5.))
+                    .child(title_line(item, false).text_size(px(14.)))
+                    .child(progress_bar(item.progress))
+                    .child(progress),
+            )
+            .child(
+                row_icon_button(
+                    ("cancel", id_u64),
+                    "Cancelar download",
+                    IconName::Close.into(),
+                    row_group,
+                    false,
+                )
+                .inactive(!self.ready() || matches!(item.status, Status::Cancelling))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.send(Request::Cancel(id), cx);
+                })),
+            );
+        // 10 px outer margin + the list's own padding line the block up with the URL field.
+        div().px(px(ROW_PADDING)).when(last, Styled::pb_1).child(
+            div()
+                .px(px(14.))
+                .bg(rgb(SURFACE))
+                .when(first, |block| block.pt_1().rounded_t(px(10.)))
+                .when(last, |block| block.pb_1().rounded_b(px(10.)))
+                .child(content),
+        )
+    }
+
+    /// Linha do histórico. O texto abre e fecha os detalhes; as ações ficam à direita.
+    fn history_row(
         &self,
         item: &Download,
         now: i64,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Div {
         let id = item.id;
         let id_u64 = id.cast_unsigned();
+        let expanded = self.expanded == Some(id);
         let missing =
             matches!(item.status, Status::Completed(_)) && item.file == FileState::Missing;
-        let title = item.title.clone().map_or_else(
-            || SharedString::from(Arc::clone(&item.url)),
-            SharedString::from,
-        );
         let row_group = SharedString::from(format!("download-row-{id}"));
 
         let row_focus = window
@@ -449,69 +465,63 @@ impl Desktop {
             .read(cx)
             .clone();
         let row_focused = row_focus.contains_focused(window, cx);
+        let highlighted = expanded || row_focused;
 
-        let body = self.row_body(item, &title, missing, now);
-        let thumb = row_thumbnail(
-            self.snapshot.thumbnail(item.thumbnail_url.as_deref()),
-            item.duration,
-            missing,
-        );
-        let actions = self.row_actions(item, missing, row_group.clone(), row_focused, cx);
+        let main = column()
+            .id(("details", id_u64))
+            .role(Role::Button)
+            .aria_label(title_text(item))
+            .aria_expanded(expanded)
+            .tab_index(0)
+            .cursor_pointer()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .rounded(px(6.))
+            // Room for the focus ring around the text, without moving the text itself.
+            .px(px(6.))
+            .mx(px(-7.))
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .focus_visible(|style| style.border_color(rgb(ACCENT)))
+            .child(title_line(item, expanded).text_size(px(15.)))
+            .child(self.row_subtitle(item, missing, now))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.toggle_details(id, window, cx);
+            }));
 
-        div()
+        let line = div()
             .id(("download", id_u64))
-            .group(row_group)
+            .group(row_group.clone())
             .track_focus(&row_focus)
             .flex()
             .items_center()
-            .gap_3()
+            .gap(px(ROW_GAP))
             .w_full()
-            .rounded(px(10.))
-            .px(px(10.))
-            .py(px(8.))
-            .hover(|style| style.bg(rgb(SURFACE)))
-            .when(row_focused, |row| row.bg(rgb(SURFACE)))
-            .child(thumb)
-            .child(body)
-            .child(actions)
-    }
-
-    fn row_body(&self, item: &Download, title: &SharedString, missing: bool, now: i64) -> Div {
-        let id_u64 = item.id.cast_unsigned();
-        let title_tip = title.clone();
-        // Long titles are cut with an ellipsis; the full title shows on hover.
-        let body = column().gap_1().flex_1().min_w_0().child(
-            div()
-                .id(("title", id_u64))
-                .truncate()
-                .text_size(px(15.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(TEXT))
-                .child(title.clone())
-                .tooltip(move |window, cx| Tooltip::new(title_tip.clone()).build(window, cx)),
-        );
-
-        if item.status.is_active() {
-            let detail = match item.status {
-                Status::Pending => "Na fila".to_owned(),
-                Status::Cancelling => "Cancelando…".to_owned(),
-                _ => {
-                    let mut parts = vec![format!("{}%", item.progress)];
-                    parts.extend(item.speed.and_then(format::speed));
-                    parts.extend(item.eta.filter(|eta| *eta > 0).map(format::remaining));
-                    parts.join(" · ")
+            .map(|row| {
+                if expanded {
+                    row.rounded_t(px(10.))
+                } else {
+                    row.rounded(px(10.))
                 }
-            };
-            return body.gap(px(3.)).child(progress_bar(item.progress)).child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(OUTLINE))
-                    .truncate()
-                    .child(detail),
-            );
-        }
+            })
+            .px(px(ROW_PADDING))
+            .py_2()
+            .hover(|style| style.bg(rgb(SURFACE)))
+            .when(highlighted, |row| row.bg(rgb(SURFACE)))
+            .child(row_thumbnail(
+                self.snapshot.thumbnail(item.thumbnail_url.as_deref()),
+                item.duration,
+                HISTORY_THUMBNAIL,
+                missing || matches!(item.status, Status::Failed(_)),
+            ))
+            .child(main)
+            .child(self.row_actions(item, missing, row_group, highlighted, cx));
 
-        body.child(self.row_subtitle(item, missing, now))
+        div().w_full().child(line).when(expanded, |entry| {
+            let indent = ROW_PADDING + HISTORY_THUMBNAIL + ROW_GAP;
+            entry.child(self.row_details(item, indent, cx))
+        })
     }
 
     fn row_subtitle(&self, item: &Download, missing: bool, now: i64) -> AnyElement {
@@ -528,7 +538,7 @@ impl Desktop {
                     None => shared_cow(reason.clone()),
                 };
                 row()
-                    .gap_0()
+                    .gap_1()
                     .min_w_0()
                     .child(
                         div()
@@ -536,7 +546,7 @@ impl Desktop {
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(ERROR))
-                            .child("Falhou"),
+                            .child("Falhou."),
                     )
                     .child(
                         div()
@@ -546,7 +556,7 @@ impl Desktop {
                             .truncate()
                             .text_sm()
                             .text_color(rgb(OUTLINE))
-                            .child(format!(" · {reason}"))
+                            .child(shared_cow(reason))
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
                     )
                     .into_any_element()
@@ -564,45 +574,34 @@ impl Desktop {
                 })
                 .into_any_element(),
             Status::Completed(_) => {
-                let mut meta = Vec::new();
+                let mut meta: Vec<SharedString> = Vec::new();
                 if let FileState::Present(bytes) = item.file {
-                    meta.push(format::size(bytes));
+                    meta.push(format::size(bytes).into());
                 }
-                meta.push(item.format.label().into());
+                meta.push(match item.height {
+                    Some(height) if item.format == Format::Video => {
+                        format::height_label(height).into()
+                    }
+                    _ => item.format.label().into(),
+                });
                 if let Some(finished) = item.finished_at {
-                    meta.push(format::when(finished, now, offset));
+                    meta.push(format::when(finished, now, offset).into());
                 }
-                let mut tip_parts = Vec::new();
-                if item.format == Format::Video {
-                    tip_parts.extend(item.height.map(format::height_label));
-                }
-                if let Some(finished) = item.finished_at {
-                    tip_parts.push(format::date_time(finished, offset));
-                }
-                let tip =
-                    (!tip_parts.is_empty()).then(|| SharedString::from(tip_parts.join(" · ")));
-                div()
+                facts(meta)
                     .id(("meta", id_u64))
-                    .text_sm()
-                    .text_color(rgb(OUTLINE))
-                    .truncate()
-                    .child(meta.join(" · "))
-                    .when_some(tip, |el, tip| {
+                    .when_some(item.finished_at, |el, finished| {
+                        let tip = SharedString::from(format::date_time(finished, offset));
                         el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
                     .into_any_element()
             }
             _ => {
-                let mut meta = vec!["Cancelado".to_owned()];
+                let mut meta = vec![SharedString::from("Cancelado")];
                 if let Some(finished) = item.finished_at {
-                    meta.push(format::when(finished, now, offset));
+                    meta.push(format::when(finished, now, offset).into());
                 }
-                div()
+                facts(meta)
                     .id(("meta", id_u64))
-                    .text_sm()
-                    .text_color(rgb(OUTLINE))
-                    .truncate()
-                    .child(meta.join(" · "))
                     .when_some(item.finished_at, |el, finished| {
                         let tip = SharedString::from(format::date_time(finished, offset));
                         el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -624,22 +623,6 @@ impl Desktop {
         let id_u64 = id.cast_unsigned();
         let ready = self.ready();
         let actions = row().flex_shrink_0().gap_1();
-
-        if item.status.is_active() {
-            return actions.child(
-                row_icon_button(
-                    ("cancel", id_u64),
-                    "Cancelar download",
-                    IconName::Close.into(),
-                    row_group,
-                    row_focused,
-                )
-                .inactive(!ready || matches!(item.status, Status::Cancelling))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.send(Request::Cancel(id), cx);
-                })),
-            );
-        }
 
         let completed = matches!(item.status, Status::Completed(_)) && !missing;
         let actions = if completed {
@@ -704,46 +687,18 @@ impl Desktop {
         )
         .inactive(!self.ready())
         .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-            let show_details = view.clone();
             let copy = view.clone();
             let redownload = view.clone();
             let remove = view.clone();
 
             let menu = menu
-                .item(
-                    PopupMenuItem::new("Detalhes").on_click(move |_, window, cx| {
-                        let _ = show_details.update(cx, |view, cx| {
-                            if let Some(item) = view.find_download(id) {
-                                view.details = Some(view.details_for(item));
-                                view.details_focus.focus(window, cx);
-                                cx.notify();
-                            }
-                        });
-                    }),
-                )
                 .item(PopupMenuItem::new("Copiar link").on_click(move |_, _, cx| {
-                    let _ = copy.update(cx, |view, cx| {
-                        if let Some(url) = view.find_download(id).map(|item| item.url.to_string()) {
-                            view.copy_link(url, cx);
-                        }
-                    });
+                    let _ = copy.update(cx, |view, cx| view.copy_download_link(id, cx));
                 }))
                 .item(
                     PopupMenuItem::new("Baixar de novo").on_click(move |_, _, cx| {
-                        let _ = redownload.update(cx, |view, cx| {
-                            if let Some((url, choice)) = view.find_download(id).map(|item| {
-                                (
-                                    item.url.to_string(),
-                                    Choice {
-                                        format: item.format,
-                                        max_height: item.max_height,
-                                        subtitles: item.subtitles,
-                                    },
-                                )
-                            }) {
-                                view.redownload(id, url, choice, completed, cx);
-                            }
-                        });
+                        let _ =
+                            redownload.update(cx, |view, cx| view.redownload(id, completed, cx));
                     }),
                 )
                 .separator()
@@ -783,4 +738,26 @@ impl Desktop {
             ))
         })
     }
+}
+
+fn title_text(item: &Download) -> SharedString {
+    item.title.clone().map_or_else(
+        || SharedString::from(Arc::clone(&item.url)),
+        SharedString::from,
+    )
+}
+
+/// Título numa linha só: o que não cabe termina em reticências e aparece inteiro no tooltip.
+/// Com `full`, quebra em quantas linhas precisar e dispensa o tooltip.
+fn title_line(item: &Download, full: bool) -> Stateful<Div> {
+    let title = title_text(item);
+    let tip = title.clone();
+    div()
+        .id(("title", item.id.cast_unsigned()))
+        .font_weight(FontWeight::MEDIUM)
+        .child(title)
+        .when(!full, |line| {
+            line.truncate()
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
 }

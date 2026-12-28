@@ -9,10 +9,7 @@ use directories::UserDirs;
 use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::NamedTempFile;
 
-use crate::model::{
-    DEFAULT_CONCURRENT_FRAGMENTS, Download, Filter, Metadata, Settings, Status,
-    matches_normalized_query, normalize_query,
-};
+use crate::model::{DEFAULT_CONCURRENT_FRAGMENTS, Download, Metadata, Settings, Status};
 
 const SCHEMA_VERSION: i64 = 3;
 const STATUS_OTHER: i64 = 0;
@@ -314,82 +311,26 @@ impl Store {
 
     /// Downloads finalizados, do término mais recente ao mais antigo, até `limit` itens.
     /// O segundo valor indica se há mais itens. Registros antigos, sem data, vêm por último.
-    pub fn history(
-        &self,
-        limit: usize,
-        filter: Filter,
-        query: &str,
-    ) -> Result<(Vec<Download>, bool)> {
-        let status_filter = match filter {
-            Filter::Active => return Ok((Vec::new(), false)),
-            Filter::All => None,
-            Filter::Completed => Some(STATUS_COMPLETED),
-            Filter::Failed => Some(STATUS_FAILED),
-        };
-        let normalized_query = normalize_query(query);
+    pub fn history(&self, limit: usize) -> Result<(Vec<Download>, bool)> {
         let mut items = Vec::with_capacity(limit.saturating_add(1).min(256));
-        if let Some(kind) = status_filter {
-            let mut statement = self.db.prepare_cached(
-                "SELECT d.id, d.item, json_extract(m.data, '$.thumbnail_url')
-                 FROM downloads d
-                 LEFT JOIN metadata m
-                    ON m.url = json_extract(d.item, '$.url')
-                   AND m.fetched_at >= unixepoch() - 604800
-                   AND json_type(m.data, '$.thumbnail_url') IS NOT NULL
-                 WHERE d.active = 0 AND d.status_kind = ?1
-                 ORDER BY coalesce(json_extract(d.item, '$.finished_at'), 0) DESC, d.id DESC",
-            )?;
-            for item in statement.query_map([kind], read_history_item)? {
-                let item = item?;
-                if matches_normalized_query(&item, &normalized_query) {
-                    items.push(item);
-                    if items.len() > limit {
-                        break;
-                    }
-                }
-            }
-        } else {
-            let mut statement = self.db.prepare_cached(
-                "SELECT d.id, d.item, json_extract(m.data, '$.thumbnail_url')
-                 FROM downloads d
-                 LEFT JOIN metadata m
-                    ON m.url = json_extract(d.item, '$.url')
-                   AND m.fetched_at >= unixepoch() - 604800
-                   AND json_type(m.data, '$.thumbnail_url') IS NOT NULL
-                 WHERE d.active = 0
-                 ORDER BY coalesce(json_extract(d.item, '$.finished_at'), 0) DESC, d.id DESC",
-            )?;
-            // Filtering in Rust keeps the search consistent with Unicode case folding.
-            for item in statement.query_map([], read_history_item)? {
-                let item = item?;
-                if matches_normalized_query(&item, &normalized_query) {
-                    items.push(item);
-                    if items.len() > limit {
-                        break;
-                    }
-                }
-            }
+        let mut statement = self.db.prepare_cached(
+            "SELECT d.id, d.item, json_extract(m.data, '$.thumbnail_url')
+             FROM downloads d
+             LEFT JOIN metadata m
+                ON m.url = json_extract(d.item, '$.url')
+               AND m.fetched_at >= unixepoch() - 604800
+               AND json_type(m.data, '$.thumbnail_url') IS NOT NULL
+             WHERE d.active = 0
+             ORDER BY coalesce(json_extract(d.item, '$.finished_at'), 0) DESC, d.id DESC
+             LIMIT ?1",
+        )?;
+        let fetch = i64::try_from(limit.saturating_add(1))?;
+        for item in statement.query_map([fetch], read_history_item)? {
+            items.push(item?);
         }
         let more = items.len() > limit;
         items.truncate(limit);
         Ok((items, more))
-    }
-
-    /// Quantidade de finalizados: (todos, concluídos, com erro).
-    pub fn history_counts(&self) -> Result<(usize, usize, usize)> {
-        let mut stmt = self.db.prepare_cached(
-            "SELECT count(*),
-                    coalesce(sum(CASE WHEN status_kind = 1 THEN 1 ELSE 0 END), 0),
-                    coalesce(sum(CASE WHEN status_kind = 2 THEN 1 ELSE 0 END), 0)
-             FROM downloads WHERE active = 0",
-        )?;
-        let (all, completed, failed): (i64, i64, i64) =
-            stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-        Ok((
-            usize::try_from(all)?,
-            usize::try_from(completed)?,
-            usize::try_from(failed)?,
-        ))
     }
 
     /// Apaga os registros finalizados. Os arquivos baixados não são tocados.
@@ -658,7 +599,7 @@ mod tests {
         };
         item.id = store.insert(&item)?;
         assert!(Store::open_at(&data, &config, path.into()).is_err());
-        assert!(store.history(25, Filter::All, "")?.0.is_empty());
+        assert!(store.history(25)?.0.is_empty());
         store.save_settings(&Settings {
             output_folder: path.into(),
             concurrent_fragments: 2,
@@ -671,7 +612,7 @@ mod tests {
         let (store, settings) = Store::open_at(&data, &config, path.join("downloads"))?;
         assert_eq!(settings.concurrent_fragments, 2);
         assert_eq!(settings.default_format, Format::Audio);
-        let (items, more) = store.history(25, Filter::All, "")?;
+        let (items, more) = store.history(25)?;
         assert!(!more);
         assert_eq!(items[0].id, item.id);
         assert!(matches!(items[0].status, Status::Failed(_)));
@@ -680,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_history_by_finish_time_with_filters_and_clears_it() -> Result<()> {
+    fn lists_history_by_finish_time_and_clears_it() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path();
         let (store, _) = Store::open_at(path, path, path.into())?;
@@ -713,7 +654,7 @@ mod tests {
             store.update(&Download { id, ..download })?;
             ids.push(id);
         }
-        let (items, more) = store.history(25, Filter::All, "")?;
+        let (items, more) = store.history(25)?;
         let titles: Vec<_> = items
             .iter()
             .filter_map(|item| item.title.as_deref())
@@ -721,16 +662,13 @@ mod tests {
         assert_eq!(titles, ["Tarde", "Cedo", "Antigo"]);
         assert!(!more);
 
-        let (items, more) = store.history(1, Filter::Completed, "")?;
-        assert_eq!(items[0].title.as_deref(), Some("Cedo"));
+        let (items, more) = store.history(1)?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title.as_deref(), Some("Tarde"));
         assert!(more);
-        assert_eq!(store.history(25, Filter::Failed, "")?.0.len(), 1);
-        assert!(store.history(25, Filter::Active, "")?.0.is_empty());
-        assert_eq!(store.history(25, Filter::All, "CEDO")?.0.len(), 1);
-        assert_eq!(store.history_counts()?, (3, 2, 1));
 
         assert_eq!(store.clear_history()?, 3);
-        assert!(store.history(25, Filter::All, "")?.0.is_empty());
+        assert!(store.history(25)?.0.is_empty());
         assert!(store.utc_offset()?.abs() <= 14 * 3_600);
         Ok(())
     }
@@ -771,7 +709,8 @@ mod tests {
                AND m.fetched_at >= unixepoch() - 604800
                AND json_type(m.data, '$.thumbnail_url') IS NOT NULL
              WHERE d.active = 0
-             ORDER BY coalesce(json_extract(d.item, '$.finished_at'), 0) DESC, d.id DESC",
+             ORDER BY coalesce(json_extract(d.item, '$.finished_at'), 0) DESC, d.id DESC
+             LIMIT 26",
         )?;
         assert!(
             history_plan
@@ -784,42 +723,6 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("USE TEMP B-TREE")),
             "history query still sorts with temp B-tree: {history_plan:?}"
-        );
-
-        let filtered_plan = explain(
-            "SELECT d.id, d.item, json_extract(m.data, '$.thumbnail_url')
-             FROM downloads d
-             LEFT JOIN metadata m
-                ON m.url = json_extract(d.item, '$.url')
-               AND m.fetched_at >= unixepoch() - 604800
-               AND json_type(m.data, '$.thumbnail_url') IS NOT NULL
-             WHERE d.active = 0 AND d.status_kind = 1
-             ORDER BY coalesce(json_extract(d.item, '$.finished_at'), 0) DESC, d.id DESC",
-        )?;
-        assert!(
-            filtered_plan
-                .iter()
-                .any(|line| line.contains("downloads_history_status_order")),
-            "unexpected filtered plan: {filtered_plan:?}"
-        );
-        assert!(
-            !filtered_plan
-                .iter()
-                .any(|line| line.contains("USE TEMP B-TREE")),
-            "filtered history query still sorts with temp B-tree: {filtered_plan:?}"
-        );
-
-        let counts_plan = explain(
-            "SELECT count(*),
-                    coalesce(sum(CASE WHEN status_kind = 1 THEN 1 ELSE 0 END), 0),
-                    coalesce(sum(CASE WHEN status_kind = 2 THEN 1 ELSE 0 END), 0)
-             FROM downloads WHERE active = 0",
-        )?;
-        assert!(
-            counts_plan
-                .iter()
-                .any(|line| line.contains("COVERING INDEX downloads_history_status_order")),
-            "counts query did not use covering index: {counts_plan:?}"
         );
 
         let metadata_plan = explain(
@@ -903,15 +806,21 @@ mod tests {
         }
 
         let (store, _) = Store::open_at(path, path, path.into())?;
-        assert_eq!(store.history_counts()?, (2, 1, 1));
-        let (completed, _) = store.history(25, Filter::Completed, "")?;
-        assert_eq!(completed.len(), 1);
+        let (items, _) = store.history(25)?;
+        assert_eq!(items.len(), 2);
+        let completed = items
+            .iter()
+            .find(|item| matches!(item.status, Status::Completed(_)))
+            .context("registro concluído")?;
         assert_eq!(
-            completed[0].thumbnail_url.as_deref(),
+            completed.thumbnail_url.as_deref(),
             Some("https://img.example/v.jpg")
         );
-        let (failed, _) = store.history(25, Filter::Failed, "")?;
-        assert_eq!(failed.len(), 1);
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.status, Status::Failed(_)))
+        );
         assert!(store.metadata("https://legacy.example/no-thumb")?.is_none());
         Ok(())
     }

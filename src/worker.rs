@@ -18,8 +18,8 @@ use tokio::task::JoinSet;
 use crate::instance::ActivationServer;
 use crate::media::{self, DownloadSpec, Update};
 use crate::model::{
-    Choice, DefaultQuality, Download, FileState, Filter, Format, Metadata, Preview, Settings,
-    Status, now, video_url, youtube_thumbnail,
+    Choice, DefaultQuality, Download, FileState, Format, Metadata, Preview, Settings, Status, now,
+    video_url, youtube_thumbnail,
 };
 use crate::store::Store;
 use crate::tools::{self, Job, ToolsStatus};
@@ -125,17 +125,13 @@ type Thumbnails = BTreeMap<String, Option<Arc<RenderImage>>>;
 pub struct Snapshot {
     pub settings: Option<Settings>,
     pub active: Arc<[Download]>,
-    /// Downloads finalizados que atendem ao filtro, do mais recente ao mais antigo.
+    /// Downloads finalizados, do mais recente ao mais antigo.
     pub history: Arc<[Download]>,
     /// Quantos itens finalizados foram pedidos; cresce com `Request::LoadMore`.
     pub limit: usize,
     pub more: bool,
-    pub filter: Filter,
-    pub query: String,
     /// Deslocamento do horário local em relação ao UTC, em segundos.
     pub utc_offset: i64,
-    /// Quantos finalizados existem: (todos, concluídos, com erro), sem filtro nem busca.
-    pub history_counts: (usize, usize, usize),
     pub preview: Option<(String, Preview)>,
     thumbnails: Arc<Thumbnails>,
     /// Quantidade e tamanho em bytes das miniaturas salvas no cache LRU do `SQLite`.
@@ -202,8 +198,6 @@ pub enum Request {
     },
     /// Carrega mais itens finalizados.
     LoadMore,
-    /// Troca o filtro e a busca da lista, voltando ao primeiro bloco.
-    Filter(Filter, String),
     /// Apaga os registros finalizados, sem tocar nos arquivos.
     ClearHistory,
     /// Apaga o cache local de miniaturas no `SQLite` e compacta o banco.
@@ -346,7 +340,7 @@ async fn run_with_services(
         progress,
         tools_progress,
     );
-    queue.load_history(true).await?;
+    queue.load_history().await?;
     queue.snapshot.thumbnail_cache = queue.store.thumbnail_cache_stats()?;
     queue.load_thumbnails();
     queue.publish(updates);
@@ -589,12 +583,8 @@ impl Queue {
         true
     }
 
-    async fn load_history(&mut self, refresh_counts: bool) -> Result<()> {
-        let (mut items, more) = self.store.history(
-            self.snapshot.limit,
-            self.snapshot.filter,
-            &self.snapshot.query,
-        )?;
+    async fn load_history(&mut self) -> Result<()> {
+        let (mut items, more) = self.store.history(self.snapshot.limit)?;
         let paths: Vec<(usize, PathBuf)> = items
             .iter()
             .enumerate()
@@ -627,10 +617,7 @@ impl Queue {
         }
         self.snapshot.history = items.into();
         self.snapshot.more = more;
-        if refresh_counts {
-            self.snapshot.utc_offset = self.store.utc_offset()?;
-            self.snapshot.history_counts = self.store.history_counts()?;
-        }
+        self.snapshot.utc_offset = self.store.utc_offset()?;
         Ok(())
     }
 
@@ -645,22 +632,15 @@ impl Queue {
             Request::LoadMore => {
                 if self.snapshot.more {
                     self.snapshot.limit += PAGE_SIZE;
-                    self.load_history(false).await?;
+                    self.load_history().await?;
                 }
                 Ok(())
-            }
-            Request::Filter(filter, query) => {
-                self.snapshot.filter = filter;
-                self.snapshot.query = query;
-                self.snapshot.limit = PAGE_SIZE;
-                self.visible_thumbnails = None;
-                self.load_history(false).await
             }
             Request::ClearHistory => {
                 let removed = self.store.clear_history()?;
                 self.snapshot.limit = PAGE_SIZE;
                 self.visible_thumbnails = None;
-                self.load_history(true).await?;
+                self.load_history().await?;
                 self.snapshot.set_notice(match removed {
                     0 => "O histórico já estava vazio.".into(),
                     1 => "1 registro removido do histórico.".into(),
@@ -826,7 +806,7 @@ impl Queue {
         self.store.update(&item)?;
         self.jobs.insert(id, item);
         self.active_dirty = true;
-        self.load_history(true).await
+        self.load_history().await
     }
 
     async fn cancel(&mut self, id: i64) -> Result<()> {
@@ -844,7 +824,7 @@ impl Queue {
                 self.store.update(&item)?;
                 self.jobs.remove(&id);
                 self.active_dirty = true;
-                self.load_history(true).await?;
+                self.load_history().await?;
             }
         }
         Ok(())
@@ -984,7 +964,7 @@ impl Queue {
             }
             Event::Finished(id, result) => {
                 self.persist_result(id, result)?;
-                self.load_history(true).await?;
+                self.load_history().await?;
                 self.apply_staged_update();
             }
             Event::Tools(outcome) => {
@@ -1026,7 +1006,7 @@ impl Queue {
                                 item.url.as_ref() == url && item.thumbnail_url.is_none()
                             })
                         {
-                            self.load_history(false).await?;
+                            self.load_history().await?;
                         }
                         Preview::Ready(info)
                     }
@@ -1067,7 +1047,7 @@ impl Queue {
             Ok(path) => path,
             Err(error) => {
                 // Show "Arquivo não encontrado" on the card if it was moved or deleted.
-                self.load_history(false).await?;
+                self.load_history().await?;
                 return Err(error);
             }
         };
@@ -1094,7 +1074,7 @@ impl Queue {
             }
         }
         self.store.remove(id)?;
-        self.load_history(true).await
+        self.load_history().await
     }
 }
 
@@ -1426,7 +1406,6 @@ mod tests {
             })
             .await?;
         assert!(matches!(advanced.history[0].status, Status::Completed(_)));
-        assert_eq!(advanced.history_counts, (1, 1, 0));
 
         harness
             .services
@@ -1435,7 +1414,11 @@ mod tests {
         let done = harness
             .wait_for(|s| s.active.is_empty() && s.history.len() == 2)
             .await?;
-        assert_eq!(done.history_counts, (2, 2, 0));
+        assert!(
+            done.history
+                .iter()
+                .all(|item| matches!(item.status, Status::Completed(_)))
+        );
         harness.shutdown().await
     }
 
@@ -1514,7 +1497,7 @@ mod tests {
             .finish_download(id, Err(anyhow::anyhow!("falha simulada")))
             .await?;
         let failed = harness
-            .wait_for(|s| s.active.is_empty() && s.history_counts == (1, 0, 1))
+            .wait_for(|s| s.active.is_empty() && s.history.len() == 1)
             .await?;
         assert!(matches!(failed.history[0].status, Status::Failed(_)));
 
@@ -1528,7 +1511,7 @@ mod tests {
             .finish_download(id, Ok(Some(PathBuf::from("/tmp/dup.mp4"))))
             .await?;
         let completed = harness
-            .wait_for(|s| s.active.is_empty() && s.history_counts == (1, 1, 0))
+            .wait_for(|s| s.active.is_empty() && s.history.len() == 1)
             .await?;
         assert!(matches!(completed.history[0].status, Status::Completed(_)));
         harness.shutdown().await
@@ -1623,7 +1606,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filter_and_load_more_preserve_history_counts_and_paginate() -> Result<()> {
+    async fn load_more_paginates_the_history() -> Result<()> {
         let mut harness = Harness::start_with_setup(2, |store| {
             for index in 0..30_i64 {
                 let status = if index % 3 == 0 {
@@ -1658,22 +1641,10 @@ mod tests {
 
         let initial = harness.wait_for(|s| s.history.len() == PAGE_SIZE).await?;
         assert!(initial.more);
-        assert_eq!(initial.history_counts, (30, 20, 10));
 
         harness.requests.send(Request::LoadMore).await?;
         let expanded = harness.wait_for(|s| s.history.len() == 30).await?;
         assert!(!expanded.more);
-        assert_eq!(expanded.history_counts, (30, 20, 10));
-
-        harness
-            .requests
-            .send(Request::Filter(Filter::Failed, String::new()))
-            .await?;
-        let failed = harness
-            .wait_for(|s| s.filter == Filter::Failed && s.history.len() == 10)
-            .await?;
-        assert!(!failed.more);
-        assert_eq!(failed.history_counts, (30, 20, 10));
         harness.shutdown().await
     }
 

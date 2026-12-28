@@ -98,7 +98,7 @@ async fn downloads_mp4_and_mp3_with_a_real_yt_dlp_process() -> Result<()> {
     timeout(Duration::from_secs(10), worker).await???;
     let (store, settings) = Store::open_at(&data, &config, folder)?;
     assert_eq!(settings.concurrent_fragments, 3);
-    assert_eq!(store.history(25, crate::model::Filter::All, "")?.0.len(), 2);
+    assert_eq!(store.history(25)?.0.len(), 2);
     assert!(store.metadata(&regular_url)?.is_some());
     accept.abort();
     Ok(())

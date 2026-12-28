@@ -1,138 +1,82 @@
-//! Modal de detalhes do download.
+//! Detalhes de um download, abertos na própria linha da lista.
 
 use std::sync::Arc;
 
-use gpui_kit::component::IconName;
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{
-    Context, Div, FontWeight, InteractiveElement, KeyDownEvent, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, div, px, rgb,
-};
+use gpui_kit::{Context, Div, ParentElement, SharedString, Styled, px, rgb};
 
 use super::Desktop;
-use super::components::{
-    column, detail_row, icon_button, modal_backdrop, modal_dialog, muted, outline_button, row,
-};
-use super::theme::TEXT;
+use super::components::{Inactive, column, detail_row, outline_button, row};
+use super::theme::{SETTING_CONTROL_HEIGHT, SURFACE};
 use crate::format;
-use crate::model::{Download, FileState, Format};
-
-#[derive(Clone)]
-pub(super) struct DownloadDetails {
-    title: SharedString,
-    url: Arc<str>,
-    format: &'static str,
-    resolution: Option<String>,
-    size: Option<String>,
-    date_time: Option<String>,
-}
+use crate::model::{Download, FileState, Format, Status};
 
 impl Desktop {
-    pub(super) fn details_for(&self, item: &Download) -> DownloadDetails {
-        DownloadDetails {
-            title: item.title.clone().map_or_else(
-                || SharedString::from(Arc::clone(&item.url)),
-                SharedString::from,
-            ),
-            url: Arc::clone(&item.url),
-            format: item.format.name(),
-            resolution: (item.format == Format::Video)
-                .then(|| item.height.map(format::height_label))
-                .flatten(),
-            size: match item.file {
-                FileState::Present(bytes) => Some(format::size(bytes)),
-                _ => None,
-            },
-            date_time: item
-                .finished_at
-                .or(item.created_at)
-                .map(|ts| format::date_time(ts, self.snapshot.utc_offset)),
-        }
-    }
+    /// Continuação da linha aberta: mesma superfície, com o texto alinhado ao título (`indent`).
+    pub(super) fn row_details(&self, item: &Download, indent: f32, cx: &Context<Self>) -> Div {
+        let id = item.id;
+        let id_u64 = id.cast_unsigned();
+        let resolution = (item.format == Format::Video)
+            .then(|| item.height.map(format::height_label))
+            .flatten();
+        let format = match resolution {
+            Some(resolution) => format!("{}, {resolution}", item.format.name()),
+            None => item.format.name().to_owned(),
+        };
+        let size = match item.file {
+            FileState::Present(bytes) => Some(format::size(bytes)),
+            _ => None,
+        };
+        let date = item
+            .finished_at
+            .or(item.created_at)
+            .map(|time| format::date_time(time, self.snapshot.utc_offset));
+        // The other states already offer a new attempt on the row itself.
+        let completed =
+            matches!(item.status, Status::Completed(_)) && item.file != FileState::Missing;
 
-    pub(super) fn details_modal(
-        &self,
-        details: &DownloadDetails,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let copy_url = Arc::clone(&details.url);
-
-        modal_backdrop("details-backdrop", &self.details_focus, 0.6)
-            .on_click(cx.listener(|view, _, _, cx| {
-                view.details = None;
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    view.details = None;
-                    cx.notify();
-                }
-            }))
+        column()
+            .pt_1()
+            .pb(px(14.))
+            .pl(px(indent))
+            .pr_3()
+            .rounded_b(px(10.))
+            .bg(rgb(SURFACE))
             .child(
-                modal_dialog("details-dialog", 480.)
-                    .p_5()
-                    .gap_4()
+                column()
+                    .gap(px(6.))
+                    .child(detail_row("Formato", format))
+                    .when_some(size, |rows, size| rows.child(detail_row("Tamanho", size)))
+                    .when_some(date, |rows, date| rows.child(detail_row("Data", date)))
+                    .child(detail_row(
+                        "Pasta",
+                        item.folder.to_string_lossy().into_owned(),
+                    ))
+                    .child(detail_row(
+                        "Link",
+                        SharedString::from(Arc::clone(&item.url)),
+                    )),
+            )
+            .child(
+                row()
+                    .flex_wrap()
                     .child(
-                        row()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(16.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Detalhes do download"),
-                            )
-                            .child(
-                                icon_button(
-                                    "close-details-x",
-                                    "Fechar detalhes",
-                                    IconName::Close.into(),
-                                    36.,
-                                )
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.details = None;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
+                        outline_button(("details-copy-link", id_u64), "Copiar link")
+                            .h(px(SETTING_CONTROL_HEIGHT))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_download_link(id, cx);
+                            })),
                     )
-                    .child(detail_row("Título", details.title.clone()))
-                    .child(detail_row("Formato", details.format))
-                    .when_some(details.resolution.clone(), |dialog, resolution| {
-                        dialog.child(detail_row("Resolução", resolution))
-                    })
-                    .when_some(details.size.clone(), |dialog, size| {
-                        dialog.child(detail_row("Tamanho", size))
-                    })
-                    .when_some(details.date_time.clone(), |dialog, date_time| {
-                        dialog.child(detail_row("Data", date_time))
-                    })
-                    .child(
-                        column().gap_0().child(muted("URL de origem")).child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(TEXT))
-                                .child(SharedString::from(Arc::clone(&details.url))),
-                        ),
-                    )
-                    .child(
-                        row()
-                            .justify_end()
-                            .gap_2()
-                            .pt_1()
-                            .child(outline_button("details-copy-link", "Copiar link").on_click(
-                                cx.listener(move |view, _, _, cx| {
-                                    view.copy_link(copy_url.to_string(), cx);
-                                }),
-                            ))
-                            .child(outline_button("details-close", "Fechar").on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.details = None;
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .when(completed, |buttons| {
+                        buttons.child(
+                            outline_button(("details-redownload", id_u64), "Baixar de novo")
+                                .h(px(SETTING_CONTROL_HEIGHT))
+                                .inactive(!self.ready())
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.redownload(id, completed, cx);
+                                })),
+                        )
+                    }),
             )
     }
 }

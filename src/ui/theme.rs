@@ -12,7 +12,7 @@ pub(super) const SURFACE: u32 = 0x0021_1F26;
 pub(super) const INSET: u32 = 0x001A_1820;
 pub(super) const SELECTED: u32 = 0x0033_2D41;
 pub(super) const BORDER: u32 = 0x002E_2B36;
-/// Borda de campos de texto, botões de contorno e chips inativos.
+/// Borda de campos de texto e botões de contorno.
 pub(super) const CONTROL_BORDER: u32 = 0x0049_454F;
 pub(super) const TEXT: u32 = 0x00E6_E0E9;
 pub(super) const MUTED: u32 = 0x00CA_C4D0;
@@ -28,8 +28,6 @@ pub(super) const WARNING: u32 = 0x00FF_B74D;
 
 /// Altura compartilhada pelo campo de URL, controles segmentados e botões principais.
 pub(super) const CONTROL_HEIGHT: f32 = 40.;
-/// Altura de chips de filtro e da busca.
-pub(super) const CHIP_HEIGHT: f32 = 36.;
 /// Altura dos controles nas linhas de Configurações e no modal do link.
 pub(super) const SETTING_CONTROL_HEIGHT: f32 = 36.;
 
@@ -51,7 +49,7 @@ pub fn configure(cx: &mut App) {
     tokens.radius.md = px(8.);
     theme.apply_semantic_tokens(&tokens);
     // Semantic tokens leave component colors alone: primary buttons (Baixar, the
-    // selected filter) need the accent set explicitly, or they render white.
+    // selected segment) need the accent set explicitly, or they render white.
     let accent: gpui_kit::Hsla = rgb(ACCENT).into();
     let on_accent: gpui_kit::Hsla = rgb(ON_ACCENT).into();
     let accent_hover = accent.blend(gpui_kit::white().opacity(0.12));

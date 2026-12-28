@@ -14,7 +14,7 @@ até que o ajuste seja salvo.
 
 ### Tela principal e histórico de downloads
 
-![Tela principal com campo de link, filtros, busca e histórico de downloads](docs/screenshots/downloads.png)
+![Tela principal com campo de link e histórico de downloads](docs/screenshots/downloads.png)
 
 ### Prévia do vídeo e escolha de qualidade
 
