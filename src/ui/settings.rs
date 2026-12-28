@@ -3,20 +3,22 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Context, Div, Focusable, FontWeight, InteractiveElement, ParentElement, PathPromptOptions,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, TextAlign, Window, div, px, rgb,
+    AnyElement, Context, Div, Focusable, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, TextAlign,
+    Window, div, px, rgb,
 };
 
 use super::components::{
-    Inactive, accent_outline, app_icon, column, focused_input_frame, muted, outline_button,
-    pill_tag, row, segment, segmented, settings_card, square_button,
+    Inactive, accent_outline, app_icon, column, focused_input_frame, hint, icon_button,
+    outline_button, pill_tag, row, segment, segmented, setting_row, settings_group, status_row,
 };
-use super::theme::{ACCENT, BORDER, CONTROL_HEIGHT, ERROR, INSET, SUCCESS, WARNING};
+use super::theme::{ACCENT, ERROR, INSET, SETTING_CONTROL_HEIGHT, SUCCESS, WARNING};
 use super::{Desktop, Page};
 use crate::assets::AppIcon;
 use crate::format;
@@ -25,8 +27,11 @@ use crate::model::{
     step_concurrent_fragments,
 };
 use crate::store::THUMBNAIL_MAX_BYTES;
-use crate::tools::ToolInfo;
+use crate::tools::ToolsStatus;
 use crate::worker::Request;
+
+/// Largura máxima da tela, para os rótulos não se afastarem dos controles.
+const SETTINGS_WIDTH: f32 = 840.;
 
 /// Resultado do último salvamento das configurações, mostrado no cabeçalho.
 pub(super) enum SaveStatus {
@@ -113,16 +118,26 @@ impl Desktop {
         .detach();
     }
 
-    pub(super) fn settings(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    pub(super) fn settings(&self, window: &Window, cx: &Context<Self>) -> Div {
+        // The header stays put, so "Voltar" and the save status are always in view; only the
+        // groups scroll. Both share one width, capped so labels stay close to their controls.
         let header = row()
-            .gap_4()
-            .flex_wrap()
+            .flex_shrink_0()
+            .w_full()
+            .max_w(px(SETTINGS_WIDTH))
+            .mx_auto()
+            .px_5()
+            .pt_3()
+            .pb_2()
             .child(
-                square_button(
+                icon_button(
                     "back",
                     "Voltar para os downloads",
                     IconName::ArrowLeft.into(),
+                    SETTING_CONTROL_HEIGHT,
                 )
+                // Lines the arrow up with the groups below, not the button's empty edge.
+                .ml(px(-10.))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.page = Page::Downloads;
                     view.sync_visible_thumbnails();
@@ -131,125 +146,109 @@ impl Desktop {
             )
             .child(
                 div()
-                    .text_size(px(24.))
+                    .flex_shrink_0()
+                    .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Configurações"),
             )
             .child(div().flex_1())
-            .children(self.save_status.as_ref().map(|status| {
-                match status {
-                    SaveStatus::Saved => row()
-                        .gap_2()
-                        .text_color(rgb(SUCCESS))
-                        .child(Icon::new(IconName::Check).with_size(px(16.)))
-                        .child("Salvo"),
-                    SaveStatus::Failed(error) => row()
-                        .gap_2()
-                        .min_w_0()
-                        .text_color(rgb(WARNING))
-                        .child(Icon::new(IconName::TriangleAlert).with_size(px(16.)))
-                        .child(div().min_w_0().child(format!(
-                            "Não foi possível salvar. {}",
-                            error.lines().next().unwrap_or_default()
-                        ))),
-                }
-            }));
-        // Two columns that stack when the window is narrow. Nothing is pinned over the
-        // form: it scrolls as a whole.
-        let columns = row()
-            .items_start()
-            .flex_wrap()
-            .gap_4()
-            .child(
-                column()
-                    .gap_4()
-                    .flex_1()
-                    .min_w(px(320.))
-                    .child(self.folder_card(cx))
-                    .child(self.default_format_card(cx))
-                    .child(self.default_quality_card(cx))
-                    .child(self.history_card(cx)),
-            )
-            .child(
-                column()
-                    .gap_4()
-                    .flex_1()
-                    .min_w(px(320.))
-                    .child(self.connections_card(window, cx))
-                    .child(self.thumbnail_cache_card(cx))
-                    .child(self.tools_card(cx)),
-            );
-        // The page fills the space left by the title bar and the notice, and scrolls inside
-        // it. The bottom padding keeps the last card off the window edge.
-        div()
-            .id("settings-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.settings_scroll)
-            .child(
-                column()
-                    .gap_5()
-                    .px_5()
-                    .pt_5()
-                    .pb_8()
-                    .child(header)
-                    .child(columns),
-            )
+            .children(self.save_status.as_ref().map(save_status));
+        let groups = column()
+            .max_w(px(SETTINGS_WIDTH))
+            .mx_auto()
+            .gap_5()
+            .px_5()
+            .pt_1()
+            .pb_8()
+            .child(self.downloads_group(window, cx))
+            .child(self.tools_group(cx))
+            .child(self.storage_group(cx));
+        column().gap_0().flex_1().min_h_0().child(header).child(
+            div()
+                .id("settings-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.settings_scroll)
+                .child(groups),
+        )
     }
 
-    fn folder_card(&self, cx: &Context<Self>) -> Div {
-        settings_card("Pasta de saída").child(
-            row()
-                .gap_3()
+    fn downloads_group(&self, window: &Window, cx: &Context<Self>) -> Div {
+        settings_group(
+            "Downloads",
+            [
+                self.folder_row(window, cx),
+                self.default_format_row(cx),
+                self.default_quality_row(cx),
+                self.connections_row(window, cx),
+            ],
+        )
+    }
+
+    fn folder_row(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let focused = self
+            .folder
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let pick = icon_button(
+            "folder",
+            "Selecionar pasta",
+            app_icon(AppIcon::Folder, 18.),
+            28.,
+        )
+        .inactive(!self.ready())
+        .on_click(cx.listener(|_, _, window, cx| Self::pick_folder(window, cx)));
+        setting_row("Pasta de saída", None).child(
+            focused_input_frame(focused, INSET)
+                .flex_shrink_0()
+                .w(px(320.))
+                .h(px(SETTING_CONTROL_HEIGHT))
+                .pr_1()
                 .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&self.folder)
-                            .h(px(CONTROL_HEIGHT))
-                            .bg(rgb(INSET))
-                            .text_size(px(14.))
-                            .tab_index(0),
-                    ),
-                )
-                .child(
-                    square_button("folder", "Selecionar pasta", app_icon(AppIcon::Folder, 18.))
-                        .inactive(!self.ready())
-                        .on_click(cx.listener(|_, _, window, cx| Self::pick_folder(window, cx))),
+                    Input::new(&self.folder)
+                        .appearance(false)
+                        .text_size(px(14.))
+                        .tab_index(0)
+                        .suffix(pick),
                 ),
         )
     }
 
-    fn default_format_card(&self, cx: &Context<Self>) -> Div {
+    fn default_format_row(&self, cx: &Context<Self>) -> Div {
         let default_format = self
             .current_settings()
             .map_or(Format::Video, |settings| settings.default_format);
-        settings_card("Formato padrão").child(segmented([Format::Video, Format::Audio].map(
-            |format| {
+        setting_row("Formato padrão", None).child(setting_segmented(
+            [Format::Video, Format::Audio].map(|format| {
                 segment(
                     SharedString::from(format!("default-{}", format.label())),
                     format.name(),
                     default_format == format,
                 )
-                .flex_1()
                 .inactive(!self.ready())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.format = format;
                     view.update_settings(|settings| settings.default_format = format, cx);
                 }))
-            },
-        )))
+            }),
+        ))
     }
 
-    fn default_quality_card(&self, cx: &Context<Self>) -> Div {
+    fn default_quality_row(&self, cx: &Context<Self>) -> Div {
         let current = self.default_quality();
-        settings_card("Qualidade padrão").child(segmented(DefaultQuality::ALL.map(|quality| {
+        setting_row(
+            "Qualidade padrão",
+            Some(hint("“Perguntar” mostra as opções ao colar o link.")),
+        )
+        .child(setting_segmented(DefaultQuality::ALL.map(|quality| {
             segment(
                 SharedString::from(format!("quality-default-{}", quality.label())),
                 quality.label(),
                 current == quality,
             )
-            .flex_1()
-            .px_2()
+            .px_3()
             .inactive(!self.ready())
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.update_settings(|settings| settings.default_quality = quality, cx);
@@ -257,127 +256,64 @@ impl Desktop {
         })))
     }
 
-    fn history_card(&self, cx: &Context<Self>) -> Div {
-        settings_card("Histórico")
-            .child(muted("Os arquivos continuam na pasta."))
-            .child(
-                row().child(
-                    outline_button("clear-history", "Limpar histórico…")
-                        .inactive(!self.ready())
-                        .on_click(cx.listener(|_, _, window, cx| {
-                            Self::confirm(
-                                "Limpar o histórico?",
-                                "Os downloads concluídos, com erro e cancelados saem da lista. \
-                                 Os arquivos baixados continuam na pasta.",
-                                "Limpar histórico",
-                                || Request::ClearHistory,
-                                window,
-                                cx,
-                            );
-                        })),
-                ),
-            )
-    }
-
-    fn connections_card(&self, window: &Window, cx: &Context<Self>) -> Div {
+    fn connections_row(&self, window: &Window, cx: &Context<Self>) -> Div {
         let ready = self.ready();
         let focused = self
             .parallel
             .read(cx)
             .focus_handle(cx)
             .contains_focused(window, cx);
-        let parallel_field = focused_input_frame(focused, INSET)
-            .size(px(CONTROL_HEIGHT))
-            .child(
-                Input::new(&self.parallel)
-                    .appearance(false)
-                    .px_1()
-                    .text_align(TextAlign::Center)
-                    .text_size(px(15.))
-                    .disabled(!ready)
-                    .tab_index(0),
-            );
-        settings_card("Conexões simultâneas por download")
-            .child(
-                row()
-                    .gap_3()
-                    .child(
-                        square_button("fewer", "Diminuir conexões", IconName::Minus.into())
-                            .inactive(!ready)
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.step_parallel(false, window, cx);
-                            })),
-                    )
-                    .child(parallel_field)
-                    .child(
-                        square_button(
-                            "more-connections",
-                            "Aumentar conexões",
-                            IconName::Plus.into(),
-                        )
-                        .inactive(!ready)
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.step_parallel(true, window, cx);
-                        })),
-                    )
-                    .child(muted(format!("de 1 a {MAX_CONCURRENT_FRAGMENTS}"))),
-            )
-            .when_some(self.parallel_error.clone(), |card, error| {
-                card.child(div().text_sm().text_color(rgb(ERROR)).child(error))
-            })
-    }
-
-    fn thumbnail_cache_card(&self, cx: &Context<Self>) -> Div {
-        let (count, bytes) = self.snapshot.thumbnail_cache;
-        let summary = match count {
-            0 => "Nenhuma miniatura salva localmente.".into(),
-            1 => format!(
-                "1 miniatura em cache · {} (limite LRU de {}).",
-                format::size(bytes),
-                format::size(THUMBNAIL_MAX_BYTES),
-            ),
-            _ => format!(
-                "{count} miniaturas em cache · {} (limite LRU de {}).",
-                format::size(bytes),
-                format::size(THUMBNAIL_MAX_BYTES),
-            ),
+        let detail = match &self.parallel_error {
+            Some(error) => hint(error.clone()).text_color(rgb(ERROR)),
+            None => hint(format!("De 1 a {MAX_CONCURRENT_FRAGMENTS}.")),
         };
-        settings_card("Cache de imagens")
-            .child(muted(summary))
+        let stepper = focused_input_frame(focused, INSET)
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .h(px(SETTING_CONTROL_HEIGHT))
+            .px(px(3.))
             .child(
-                row().child(
-                    outline_button("clear-thumbnail-cache", "Limpar cache de imagens")
-                        .inactive(!self.ready() || count == 0)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.reported_thumbnails.clear();
-                            view.send(Request::ClearThumbnailCache, cx);
-                        })),
+                icon_button("fewer", "Diminuir conexões", IconName::Minus.into(), 28.)
+                    .inactive(!ready)
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.step_parallel(false, window, cx);
+                    })),
+            )
+            .child(
+                div().w(px(40.)).child(
+                    Input::new(&self.parallel)
+                        .appearance(false)
+                        .px_1()
+                        .text_align(TextAlign::Center)
+                        .text_size(px(14.))
+                        .disabled(!ready)
+                        .tab_index(0),
                 ),
             )
+            .child(
+                icon_button(
+                    "more-connections",
+                    "Aumentar conexões",
+                    IconName::Plus.into(),
+                    28.,
+                )
+                .inactive(!ready)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.step_parallel(true, window, cx);
+                })),
+            );
+        setting_row("Conexões por download", Some(detail)).child(stepper)
     }
 
-    fn tools_card(&self, cx: &Context<Self>) -> Div {
+    fn tools_group(&self, cx: &Context<Self>) -> Div {
         let tools = &self.snapshot.tools;
-        let busy = tools.busy.is_some();
-        let yt_dlp = &tools.yt_dlp;
-        let mut card = settings_card("Ferramentas")
-            .child(tool_item("yt-dlp", yt_dlp, tools.checked))
-            .child(tool_item("ffmpeg", &tools.ffmpeg, tools.checked));
-
-        if let Some(text) = tools.busy.clone() {
-            card = card.child(div().text_sm().text_color(rgb(ACCENT)).child(text));
-        } else if let Some(text) = tools.message.clone() {
-            card = card.child(muted(text));
-        }
-
-        if !tools.checked {
-            return card;
-        }
-        if yt_dlp.managed {
-            card = card
-                .child(
+        let mut rows = vec![self.yt_dlp_row(cx)];
+        if tools.checked && tools.yt_dlp.managed {
+            rows.push(
+                setting_row("Atualizar o yt-dlp automaticamente", None).child(
                     Switch::new("auto-update")
-                        .label("Atualizar o yt-dlp automaticamente")
+                        .accessibility_label("Atualizar o yt-dlp automaticamente")
                         .checked(
                             self.current_settings()
                                 .is_some_and(|settings| settings.auto_update),
@@ -387,86 +323,201 @@ impl Desktop {
                             let checked = *checked;
                             view.update_settings(|settings| settings.auto_update = checked, cx);
                         })),
-                )
-                .child(
-                    row().child(
-                        outline_button("check-updates", "Verificar atualização")
-                            .loading(busy)
-                            .inactive(busy)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.send(Request::CheckToolUpdates, cx);
-                            })),
-                    ),
-                );
-        } else {
-            let (text, label) = if yt_dlp.version.is_some() {
-                (
-                    "Para receber atualizações do yt-dlp automaticamente, use a versão que vem \
-                     com o aplicativo.",
-                    "Usar a versão do aplicativo",
-                )
-            } else {
-                (
-                    "O yt-dlp é necessário para baixar. O aplicativo instala e mantém uma versão \
-                     atualizada.",
-                    "Instalar o yt-dlp",
-                )
-            };
-            card = card.child(muted(text)).child(
-                row().child(
-                    accent_outline("install-yt-dlp", label)
-                        .loading(busy)
-                        .inactive(busy)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.send(Request::InstallTools, cx);
-                        })),
                 ),
             );
         }
-        if tools.needs_system_ffmpeg_hint() {
-            card = card.child(muted(
-                "Instale o ffmpeg pelo gerenciador de pacotes do sistema.",
-            ));
+        rows.push(
+            setting_row("ffmpeg", Some(hint(ffmpeg_detail(tools)))).children(
+                tools
+                    .checked
+                    .then(|| tool_state(tools.ffmpeg.version.is_some())),
+            ),
+        );
+        if let Some(text) = tools.busy.clone() {
+            rows.push(status_row(text).text_color(rgb(ACCENT)));
+        } else if let Some(text) = tools.message.clone() {
+            rows.push(status_row(text));
         }
-        card
+        settings_group("Ferramentas", rows)
+    }
+
+    /// `yt-dlp` com a única ação que cabe à situação: instalar, trocar pela versão do
+    /// aplicativo ou verificar atualização.
+    fn yt_dlp_row(&self, cx: &Context<Self>) -> Div {
+        let tools = &self.snapshot.tools;
+        let busy = tools.busy.is_some();
+        let row = setting_row("yt-dlp", Some(hint(yt_dlp_detail(tools))));
+        if !tools.checked {
+            return row;
+        }
+        if tools.yt_dlp.managed {
+            return row.child(
+                outline_button("check-updates", "Verificar atualização")
+                    .h(px(SETTING_CONTROL_HEIGHT))
+                    .loading(busy)
+                    .inactive(busy)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.send(Request::CheckToolUpdates, cx);
+                    })),
+            );
+        }
+        let button = if tools.yt_dlp.version.is_some() {
+            outline_button("install-yt-dlp", "Usar a versão do aplicativo")
+        } else {
+            accent_outline("install-yt-dlp", "Instalar o yt-dlp")
+        };
+        row.when(tools.yt_dlp.version.is_none(), |row| {
+            row.child(tool_state(false))
+        })
+        .child(
+            button
+                .h(px(SETTING_CONTROL_HEIGHT))
+                .loading(busy)
+                .inactive(busy)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.send(Request::InstallTools, cx);
+                })),
+        )
+    }
+
+    fn storage_group(&self, cx: &Context<Self>) -> Div {
+        let (count, bytes) = self.snapshot.thumbnail_cache;
+        let history = setting_row("Histórico", Some(hint("Os arquivos continuam na pasta.")))
+            .child(
+                outline_button("clear-history", "Limpar histórico…")
+                    .h(px(SETTING_CONTROL_HEIGHT))
+                    .inactive(!self.ready())
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        Self::confirm(
+                            "Limpar o histórico?",
+                            "Os downloads concluídos, com erro e cancelados saem da lista. \
+                             Os arquivos baixados continuam na pasta.",
+                            "Limpar histórico",
+                            || Request::ClearHistory,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        let cache = setting_row(
+            "Cache de imagens",
+            Some(hint(format::thumbnail_cache(
+                count,
+                bytes,
+                THUMBNAIL_MAX_BYTES,
+            ))),
+        )
+        .child(
+            outline_button("clear-thumbnail-cache", "Limpar cache")
+                .h(px(SETTING_CONTROL_HEIGHT))
+                .inactive(!self.ready() || count == 0)
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.reported_thumbnails.clear();
+                    view.send(Request::ClearThumbnailCache, cx);
+                })),
+        );
+        settings_group("Armazenamento", [history, cache])
     }
 }
 
-/// Item de ferramenta: nome, versão e origem, com um selo de situação.
-fn tool_item(name: &'static str, info: &ToolInfo, checked: bool) -> Div {
-    let (detail, pill) = match (&info.version, checked) {
-        (Some(version), _) => (
-            format!(
-                "{version} · {}",
-                if info.managed {
-                    "versão do aplicativo"
-                } else {
-                    "versão do sistema"
-                }
-            ),
-            Some(("Instalado", SUCCESS)),
+/// "Salvo", ou o motivo de o último salvamento ter falhado.
+fn save_status(status: &SaveStatus) -> Div {
+    match status {
+        SaveStatus::Saved => row()
+            .text_color(rgb(SUCCESS))
+            .child(Icon::new(IconName::Check).with_size(px(16.)))
+            .child("Salvo"),
+        SaveStatus::Failed(error) => row()
+            .min_w_0()
+            .text_color(rgb(WARNING))
+            .child(Icon::new(IconName::TriangleAlert).with_size(px(16.)))
+            .child(div().min_w_0().child(format!(
+                "Não foi possível salvar. {}",
+                error.lines().next().unwrap_or_default()
+            ))),
+    }
+}
+
+/// Controle segmentado na altura das linhas de configuração, sem encolher.
+fn setting_segmented(options: impl IntoIterator<Item = Button>) -> Div {
+    segmented(options)
+        .flex_shrink_0()
+        .h(px(SETTING_CONTROL_HEIGHT))
+}
+
+/// Situação de uma ferramenta: discreta quando está tudo certo, em destaque quando falta.
+fn tool_state(installed: bool) -> AnyElement {
+    if installed {
+        hint("Instalado").flex_shrink_0().into_any_element()
+    } else {
+        pill_tag("Não encontrado", ERROR).into_any_element()
+    }
+}
+
+fn yt_dlp_detail(tools: &ToolsStatus) -> String {
+    match &tools.yt_dlp.version {
+        Some(version) if tools.yt_dlp.managed => format!("{version}, versão do aplicativo."),
+        Some(version) => format!(
+            "{version}, versão do sistema. Use a do aplicativo para receber atualizações \
+             automáticas."
         ),
-        (None, true) => (
-            "Necessário para baixar".into(),
-            Some(("Não encontrado", ERROR)),
-        ),
-        (None, false) => ("Verificando…".into(), None),
-    };
-    row()
-        .gap_3()
-        .px_4()
-        .py_3()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(INSET))
-        .child(
-            column()
-                .gap_0()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-                .child(muted(detail)),
-        )
-        .children(pill.map(|(label, tone)| pill_tag(label, tone)))
+        None if tools.checked => {
+            "Necessário para baixar. O aplicativo instala e mantém uma versão atualizada.".into()
+        }
+        None => "Verificando…".into(),
+    }
+}
+
+fn ffmpeg_detail(tools: &ToolsStatus) -> String {
+    match &tools.ffmpeg.version {
+        Some(version) if tools.ffmpeg.managed => format!("{version}, versão do aplicativo."),
+        Some(version) => format!("{version}, versão do sistema."),
+        None if tools.needs_system_ffmpeg_hint() => {
+            "Necessário para baixar. Instale pelo gerenciador de pacotes do sistema.".into()
+        }
+        None if tools.checked => "Necessário para baixar.".into(),
+        None => "Verificando…".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolInfo;
+
+    fn tools(checked: bool, version: Option<&str>, managed: bool) -> ToolsStatus {
+        let info = ToolInfo {
+            version: version.map(Into::into),
+            managed,
+        };
+        ToolsStatus {
+            checked,
+            yt_dlp: info.clone(),
+            ffmpeg: info,
+            ..ToolsStatus::default()
+        }
+    }
+
+    #[test]
+    fn describes_each_tool_situation() {
+        let checking = tools(false, None, false);
+        assert_eq!(yt_dlp_detail(&checking), "Verificando…");
+        assert_eq!(ffmpeg_detail(&checking), "Verificando…");
+
+        let system = tools(true, Some("9.0"), false);
+        assert!(yt_dlp_detail(&system).starts_with("9.0, versão do sistema. Use a do aplicativo"));
+        assert_eq!(ffmpeg_detail(&system), "9.0, versão do sistema.");
+
+        let managed = tools(true, Some("9.0"), true);
+        assert_eq!(yt_dlp_detail(&managed), "9.0, versão do aplicativo.");
+        assert_eq!(ffmpeg_detail(&managed), "9.0, versão do aplicativo.");
+
+        let missing = tools(true, None, false);
+        assert!(yt_dlp_detail(&missing).starts_with("Necessário para baixar."));
+        assert!(ffmpeg_detail(&missing).starts_with("Necessário para baixar."));
+        assert_eq!(
+            ffmpeg_detail(&missing).contains("gerenciador de pacotes"),
+            !cfg!(windows)
+        );
+    }
 }

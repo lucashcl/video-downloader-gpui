@@ -145,6 +145,16 @@ pub fn speed(bytes_per_second: f64) -> Option<String> {
     })
 }
 
+/// Resumo do cache de miniaturas: `7 miniaturas, 1,2 MB de 16,0 MB.`
+#[must_use]
+pub fn thumbnail_cache(count: usize, bytes: u64, limit: u64) -> String {
+    match count {
+        0 => "Nenhuma miniatura salva.".into(),
+        1 => format!("1 miniatura, {} de {}.", size(bytes), size(limit)),
+        _ => format!("{count} miniaturas, {} de {}.", size(bytes), size(limit)),
+    }
+}
+
 /// Tempo restante estimado: `cerca de 1 min restante`, `cerca de 3 min restantes`.
 #[must_use]
 pub fn remaining(seconds: u64) -> String {
@@ -338,6 +348,19 @@ mod tests {
         assert_eq!(when(now - 2 * 3_600, now, BRT), "07:00");
         assert_eq!(when(now - DAY, now, BRT), "09:00");
         assert_eq!(when(now - 3 * DAY, now, BRT), "09:00");
+    }
+
+    #[test]
+    fn summarizes_thumbnail_cache() {
+        assert_eq!(thumbnail_cache(0, 0, 16 << 20), "Nenhuma miniatura salva.");
+        assert_eq!(
+            thumbnail_cache(1, 1_536, 16 << 20),
+            "1 miniatura, 1,5 KB de 16,0 MB."
+        );
+        assert_eq!(
+            thumbnail_cache(7, 1_536, 16 << 20),
+            "7 miniaturas, 1,5 KB de 16,0 MB."
+        );
     }
 
     #[test]

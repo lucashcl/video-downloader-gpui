@@ -30,6 +30,8 @@ pub(super) const WARNING: u32 = 0x00FF_B74D;
 pub(super) const CONTROL_HEIGHT: f32 = 40.;
 /// Altura de chips de filtro e da busca.
 pub(super) const CHIP_HEIGHT: f32 = 36.;
+/// Altura dos controles nas linhas de Configurações.
+pub(super) const SETTING_CONTROL_HEIGHT: f32 = 36.;
 
 pub fn configure(cx: &mut App) {
     gpui_kit::init(cx);

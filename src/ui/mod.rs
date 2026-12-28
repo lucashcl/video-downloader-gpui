@@ -253,11 +253,18 @@ impl Desktop {
                     }
                 },
             ),
-            cx.subscribe_in(folder, window, |view, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    view.save_folder(cx);
-                }
-            }),
+            cx.subscribe_in(
+                folder,
+                window,
+                |view, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        view.save_folder(cx);
+                        cx.notify();
+                    }
+                    InputEvent::Focus => cx.notify(),
+                    InputEvent::Change => {}
+                },
+            ),
             cx.subscribe_in(
                 parallel,
                 window,

@@ -291,13 +291,53 @@ pub(super) fn card() -> Div {
         .border_color(rgb(BORDER))
 }
 
-pub(super) fn settings_card(title: &'static str) -> Div {
-    card().gap_4().p_5().child(
-        div()
-            .text_size(px(15.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(title),
-    )
+/// Grupo de configurações: título e linhas numa só superfície, separadas por divisórias.
+pub(super) fn settings_group(title: &'static str, rows: impl IntoIterator<Item = Div>) -> Div {
+    column()
+        .gap_2()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(
+            column()
+                .gap_0()
+                .px_4()
+                .rounded(px(10.))
+                .bg(rgb(SURFACE))
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    row.when(index > 0, |row| row.border_t_1().border_color(rgb(BORDER)))
+                })),
+        )
+}
+
+/// Linha de configuração: rótulo e detalhe à esquerda; o controle entra como filho à direita
+/// e desce para a linha de baixo quando não cabe.
+pub(super) fn setting_row(title: &'static str, detail: Option<Div>) -> Div {
+    row()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_2()
+        .min_h(px(60.))
+        .py_3()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(180.))
+                .child(div().child(title))
+                .children(detail),
+        )
+}
+
+/// Linha só com texto, para o andamento ou o resultado de uma ação do grupo.
+pub(super) fn status_row(text: impl Into<SharedString>) -> Div {
+    div()
+        .py_3()
+        .text_sm()
+        .text_color(rgb(MUTED))
+        .child(text.into())
+}
+
+/// Texto de apoio abaixo ou ao lado de um rótulo.
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
+    div().text_sm().text_color(rgb(OUTLINE)).child(text.into())
 }
 
 pub(super) fn app_icon(icon: AppIcon, size: f32) -> Icon {
