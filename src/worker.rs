@@ -138,6 +138,8 @@ pub struct Snapshot {
     pub history_counts: (usize, usize, usize),
     pub preview: Option<(String, Preview)>,
     thumbnails: Arc<Thumbnails>,
+    /// Quantidade e tamanho em bytes das miniaturas salvas no cache LRU do `SQLite`.
+    pub thumbnail_cache: (usize, u64),
     pub notice: Option<String>,
     /// Identificador monotônico da última mensagem em `notice`.
     pub notice_id: u64,
@@ -204,6 +206,8 @@ pub enum Request {
     Filter(Filter, String),
     /// Apaga os registros finalizados, sem tocar nos arquivos.
     ClearHistory,
+    /// Apaga o cache local de miniaturas no `SQLite` e compacta o banco.
+    ClearThumbnailCache,
     SaveSettings(Settings),
     InstallTools,
     CheckToolUpdates,
@@ -343,6 +347,7 @@ async fn run_with_services(
         tools_progress,
     );
     queue.load_history(true).await?;
+    queue.snapshot.thumbnail_cache = queue.store.thumbnail_cache_stats()?;
     queue.load_thumbnails();
     queue.publish(updates);
 
@@ -663,6 +668,24 @@ impl Queue {
                 });
                 Ok(())
             }
+            Request::ClearThumbnailCache => {
+                let (removed, freed) = self.store.clear_thumbnail_cache()?;
+                self.snapshot.thumbnail_cache = (0, 0);
+                // Keep thumbnails empty until the Downloads view reports its visible range again.
+                self.visible_thumbnails = Some(Vec::new());
+                self.snapshot.set_notice(match removed {
+                    0 => "O cache de imagens já estava vazio.".into(),
+                    1 => format!(
+                        "1 miniatura removida do cache ({} liberados).",
+                        crate::format::size(freed)
+                    ),
+                    _ => format!(
+                        "{removed} miniaturas removidas do cache ({} liberados).",
+                        crate::format::size(freed)
+                    ),
+                });
+                Ok(())
+            }
             Request::VisibleThumbnails(urls) => {
                 self.visible_thumbnails = Some(urls);
                 Ok(())
@@ -950,8 +973,10 @@ impl Queue {
                 cache_bytes,
             } => {
                 self.thumbnail_tasks.remove(&url);
-                if let Some(bytes) = cache_bytes {
-                    let _ = self.store.save_thumbnail(&url, &bytes);
+                if let Some(bytes) = cache_bytes
+                    && let Ok(stats) = self.store.save_thumbnail(&url, &bytes)
+                {
+                    self.snapshot.thumbnail_cache = stats;
                 }
                 if let Some(slot) = Arc::make_mut(&mut self.snapshot.thumbnails).get_mut(&url) {
                     *slot = image;
@@ -1700,6 +1725,18 @@ mod tests {
         assert_eq!(
             harness.services.thumbnail_decodes.load(Ordering::Relaxed),
             1
+        );
+
+        // Clearing thumbnail cache resets stats, evicts VRAM entries, and reports a notice.
+        harness.requests.send(Request::ClearThumbnailCache).await?;
+        let cleared = harness
+            .wait_for(|s| s.thumbnail_cache == (0, 0) && s.thumbnail(Some(url.as_ref())).is_none())
+            .await?;
+        assert!(
+            cleared
+                .notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("removida do cache"))
         );
         harness.shutdown().await
     }

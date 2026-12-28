@@ -14,12 +14,18 @@ use crate::model::{
     matches_normalized_query, normalize_query,
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const STATUS_OTHER: i64 = 0;
 const STATUS_COMPLETED: i64 = 1;
 const STATUS_FAILED: i64 = 2;
 /// Prazo de retenção de miniaturas em cache (30 dias).
 const THUMBNAIL_TTL_SECS: i64 = 30 * 86_400;
+/// Limite máximo de miniaturas no cache LRU do `SQLite`.
+const THUMBNAIL_MAX_ITEMS: usize = 500;
+/// Limite máximo em bytes do cache LRU de miniaturas no `SQLite` (16 MiB).
+pub const THUMBNAIL_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Intervalo mínimo para atualizar `last_used_at` em leituras, reduzindo escritas no `SQLite`.
+const THUMBNAIL_TOUCH_INTERVAL_SECS: i64 = 3_600;
 
 const fn status_kind(status: &Status) -> i64 {
     match status {
@@ -77,7 +83,8 @@ impl Store {
         let db = Connection::open(data.join("downloads.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -8000;
@@ -160,7 +167,47 @@ impl Store {
                  PRAGMA user_version = 2;",
             )?;
         }
+        let mut need_vacuum = false;
+        if version < 3 {
+            let columns = {
+                let mut stmt = tx.prepare("PRAGMA table_info(thumbnails)")?;
+                stmt.query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if !columns.iter().any(|name| name == "size_bytes") {
+                tx.execute(
+                    "ALTER TABLE thumbnails ADD COLUMN size_bytes INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            if !columns.iter().any(|name| name == "last_used_at") {
+                tx.execute(
+                    "ALTER TABLE thumbnails ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )?;
+            }
+            tx.execute_batch(
+                "UPDATE thumbnails
+                 SET size_bytes = length(data),
+                     last_used_at = CASE WHEN last_used_at > 0 THEN last_used_at ELSE fetched_at END
+                 WHERE size_bytes = 0 OR last_used_at = 0;
+                 DROP INDEX IF EXISTS thumbnails_fetched_at;
+                 CREATE INDEX IF NOT EXISTS thumbnails_lru
+                    ON thumbnails (last_used_at DESC, size_bytes);
+                 PRAGMA user_version = 3;",
+            )?;
+            need_vacuum = true;
+        }
         tx.commit()?;
+        if need_vacuum {
+            let auto_vacuum: i64 = self
+                .db
+                .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+            if auto_vacuum != 2 {
+                self.db
+                    .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+            }
+        }
         Ok(())
     }
 
@@ -395,37 +442,139 @@ impl Store {
         Ok(())
     }
 
-    /// Lê os bytes comprimidos da miniatura em cache (até 30 dias), sem tocar na rede.
+    /// Lê os bytes comprimidos da miniatura em cache (até 30 dias), atualizando o LRU sem
+    /// gerar escritas repetidas dentro da mesma hora.
     pub fn thumbnail(&self, url: &str) -> Result<Option<Vec<u8>>> {
         let mut stmt = self.db.prepare_cached(
-            "SELECT data FROM thumbnails
+            "SELECT data, last_used_at, unixepoch() FROM thumbnails
              WHERE url = ?1 AND fetched_at >= unixepoch() - ?2",
         )?;
-        Ok(stmt
-            .query_row(params![url, THUMBNAIL_TTL_SECS], |row| row.get(0))
-            .optional()?)
+        let entry: Option<(Vec<u8>, i64, i64)> = stmt
+            .query_row(params![url, THUMBNAIL_TTL_SECS], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()?;
+        let Some((data, last_used_at, now)) = entry else {
+            return Ok(None);
+        };
+        if now.saturating_sub(last_used_at) >= THUMBNAIL_TOUCH_INTERVAL_SECS {
+            let mut touch = self
+                .db
+                .prepare_cached("UPDATE thumbnails SET last_used_at = ?1 WHERE url = ?2")?;
+            let _ = touch.execute(params![now, url]);
+        }
+        Ok(Some(data))
     }
 
-    /// Salva a miniatura comprimida em `BLOB`, mantendo no máximo as 500 mais recentes.
-    pub fn save_thumbnail(&mut self, url: &str, data: &[u8]) -> Result<()> {
-        let tx = self.db.transaction()?;
-        {
+    /// Quantidade e tamanho total em bytes das miniaturas salvas no cache do `SQLite`.
+    pub fn thumbnail_cache_stats(&self) -> Result<(usize, u64)> {
+        let mut stmt = self
+            .db
+            .prepare_cached("SELECT count(*), coalesce(sum(size_bytes), 0) FROM thumbnails")?;
+        let (count, bytes): (i64, i64) =
+            stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok((usize::try_from(count)?, u64::try_from(bytes)?))
+    }
+
+    /// Salva a miniatura comprimida em `BLOB`, aplicando política LRU por quantidade e bytes.
+    /// Retorna `(quantidade, bytes)` atuais do cache.
+    pub fn save_thumbnail(&mut self, url: &str, data: &[u8]) -> Result<(usize, u64)> {
+        self.save_thumbnail_with_limits(url, data, THUMBNAIL_MAX_ITEMS, THUMBNAIL_MAX_BYTES)
+    }
+
+    fn save_thumbnail_with_limits(
+        &mut self,
+        url: &str,
+        data: &[u8],
+        max_items: usize,
+        max_bytes: u64,
+    ) -> Result<(usize, u64)> {
+        let size_bytes = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        let (stats, pruned) = {
+            let tx = self.db.transaction()?;
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO thumbnails (url, data, fetched_at) VALUES (?1, ?2, unixepoch())
-                 ON CONFLICT(url) DO UPDATE SET data = excluded.data, fetched_at = excluded.fetched_at",
+                "INSERT INTO thumbnails (url, data, size_bytes, fetched_at, last_used_at)
+                 VALUES (?1, ?2, ?3, unixepoch(), unixepoch())
+                 ON CONFLICT(url) DO UPDATE SET
+                    data = excluded.data,
+                    size_bytes = excluded.size_bytes,
+                    fetched_at = excluded.fetched_at,
+                    last_used_at = excluded.last_used_at",
             )?;
-            upsert.execute(params![url, data])?;
-            let mut prune = tx.prepare_cached(
-                "DELETE FROM thumbnails
-                 WHERE fetched_at < unixepoch() - ?1
-                    OR rowid IN (
-                        SELECT rowid FROM thumbnails ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET 500
-                    )",
-            )?;
-            prune.execute([THUMBNAIL_TTL_SECS])?;
+            upsert.execute(params![url, data, size_bytes])?;
+            drop(upsert);
+
+            let mut prune_expired =
+                tx.prepare_cached("DELETE FROM thumbnails WHERE fetched_at < unixepoch() - ?1")?;
+            let mut pruned = prune_expired.execute([THUMBNAIL_TTL_SECS])?;
+            drop(prune_expired);
+
+            let (count, bytes): (i64, i64) = {
+                let mut stats_stmt = tx.prepare_cached(
+                    "SELECT count(*), coalesce(sum(size_bytes), 0) FROM thumbnails",
+                )?;
+                stats_stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            };
+            let mut count = usize::try_from(count)?;
+            let mut bytes = u64::try_from(bytes)?;
+
+            if count > max_items || bytes > max_bytes {
+                let rows: Vec<(i64, u64)> = {
+                    let mut scan = tx.prepare_cached(
+                        "SELECT rowid, size_bytes FROM thumbnails
+                         ORDER BY last_used_at DESC, rowid DESC",
+                    )?;
+                    scan.query_map([], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                let mut kept_count = 0usize;
+                let mut kept_bytes = 0u64;
+                let mut victims = Vec::new();
+                for (rowid, size) in rows {
+                    let fits = kept_count == 0
+                        || (kept_count < max_items && kept_bytes.saturating_add(size) <= max_bytes);
+                    if fits {
+                        kept_count += 1;
+                        kept_bytes = kept_bytes.saturating_add(size);
+                    } else {
+                        victims.push(rowid);
+                    }
+                }
+                if !victims.is_empty() {
+                    let mut delete_stmt =
+                        tx.prepare_cached("DELETE FROM thumbnails WHERE rowid = ?1")?;
+                    for rowid in victims {
+                        pruned += delete_stmt.execute([rowid])?;
+                    }
+                    count = kept_count;
+                    bytes = kept_bytes;
+                }
+            }
+            tx.commit()?;
+            ((count, bytes), pruned)
+        };
+        if pruned > 0 {
+            self.db.execute_batch("PRAGMA incremental_vacuum(64);")?;
         }
-        tx.commit()?;
-        Ok(())
+        Ok(stats)
+    }
+
+    /// Remove todas as miniaturas em cache e compacta o arquivo do banco para devolver espaço.
+    /// Retorna `(quantidade_removida, bytes_liberados)`.
+    pub fn clear_thumbnail_cache(&mut self) -> Result<(usize, u64)> {
+        let (count, bytes) = self.thumbnail_cache_stats()?;
+        if count == 0 {
+            return Ok((0, 0));
+        }
+        self.db.execute("DELETE FROM thumbnails", [])?;
+        self.db
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok((count, bytes))
     }
 }
 
@@ -768,31 +917,65 @@ mod tests {
     }
 
     #[test]
-    fn caches_thumbnail_blobs_and_uses_index_for_pruning() -> Result<()> {
+    fn enforces_lru_thumbnail_budget_and_reclaims_space_on_clear() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path();
         let (mut store, _) = Store::open_at(path, path, path.into())?;
 
-        let url = "https://img.example/thumb.jpg";
-        assert!(store.thumbnail(url)?.is_none());
-        store.save_thumbnail(url, &[0xFF, 0xD8, 0xFF, 0xD9])?;
+        let auto_vacuum: i64 = store
+            .db
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        assert_eq!(auto_vacuum, 2);
+
+        let payload = vec![0xAB; 100];
         assert_eq!(
-            store.thumbnail(url)?.as_deref(),
-            Some(&[0xFF, 0xD8, 0xFF, 0xD9][..])
+            store.save_thumbnail_with_limits("https://img.example/a.jpg", &payload, 10, 250)?,
+            (1, 100)
+        );
+        assert_eq!(
+            store.save_thumbnail_with_limits("https://img.example/b.jpg", &payload, 10, 250)?,
+            (2, 200)
+        );
+        // Make `a` older than 1h and `b` even older, then read `a` so `a` becomes MRU.
+        store.db.execute(
+            "UPDATE thumbnails SET last_used_at = unixepoch() - 7200 WHERE url = ?1",
+            ["https://img.example/a.jpg"],
+        )?;
+        store.db.execute(
+            "UPDATE thumbnails SET last_used_at = unixepoch() - 10800 WHERE url = ?1",
+            ["https://img.example/b.jpg"],
+        )?;
+        assert_eq!(
+            store.thumbnail("https://img.example/a.jpg")?.as_deref(),
+            Some(payload.as_slice())
         );
 
-        let mut stmt = store.db.prepare(
-            "EXPLAIN QUERY PLAN
-             SELECT rowid FROM thumbnails ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET 500",
-        )?;
-        let plan = stmt
-            .query_map([], |row| row.get::<_, String>(3))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Inserting `c` (100 B) exceeds the 250 B cap -> must evict `b` (LRU), keeping `a` and `c`.
+        assert_eq!(
+            store.save_thumbnail_with_limits("https://img.example/c.jpg", &payload, 10, 250)?,
+            (2, 200)
+        );
+        assert!(store.thumbnail("https://img.example/b.jpg")?.is_none());
+        assert!(store.thumbnail("https://img.example/a.jpg")?.is_some());
+        assert!(store.thumbnail("https://img.example/c.jpg")?.is_some());
+
+        // Covering index check for stats and LRU scan.
+        let plan = {
+            let mut stmt = store.db.prepare(
+                "EXPLAIN QUERY PLAN SELECT count(*), coalesce(sum(size_bytes), 0) FROM thumbnails",
+            )?;
+            stmt.query_map([], |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         assert!(
             plan.iter()
-                .any(|line| line.contains("thumbnails_fetched_at")),
-            "unexpected thumbnail prune plan: {plan:?}"
+                .any(|line| line.contains("COVERING INDEX thumbnails_lru")),
+            "unexpected thumbnail stats plan: {plan:?}"
         );
+
+        assert_eq!(store.clear_thumbnail_cache()?, (2, 200));
+        assert_eq!(store.thumbnail_cache_stats()?, (0, 0));
+        assert_eq!(store.clear_thumbnail_cache()?, (0, 0));
         Ok(())
     }
 }

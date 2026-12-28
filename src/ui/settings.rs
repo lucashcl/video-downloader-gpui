@@ -19,10 +19,12 @@ use super::components::{
 use super::theme::{ACCENT, BORDER, CONTROL_HEIGHT, ERROR, INSET, SUCCESS, WARNING};
 use super::{Desktop, Page};
 use crate::assets::AppIcon;
+use crate::format;
 use crate::model::{
     DefaultQuality, Format, MAX_CONCURRENT_FRAGMENTS, parse_concurrent_fragments,
     step_concurrent_fragments,
 };
+use crate::store::THUMBNAIL_MAX_BYTES;
 use crate::tools::ToolInfo;
 use crate::worker::Request;
 
@@ -123,6 +125,7 @@ impl Desktop {
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.page = Page::Downloads;
+                    view.sync_visible_thumbnails();
                     cx.notify();
                 })),
             )
@@ -173,6 +176,7 @@ impl Desktop {
                     .flex_1()
                     .min_w(px(320.))
                     .child(self.connections_card(window, cx))
+                    .child(self.thumbnail_cache_card(cx))
                     .child(self.tools_card(cx)),
             );
         // The page fills the space left by the title bar and the notice, and scrolls inside
@@ -321,6 +325,35 @@ impl Desktop {
             .when_some(self.parallel_error.clone(), |card, error| {
                 card.child(div().text_sm().text_color(rgb(ERROR)).child(error))
             })
+    }
+
+    fn thumbnail_cache_card(&self, cx: &Context<Self>) -> Div {
+        let (count, bytes) = self.snapshot.thumbnail_cache;
+        let summary = match count {
+            0 => "Nenhuma miniatura salva localmente.".into(),
+            1 => format!(
+                "1 miniatura em cache · {} (limite LRU de {}).",
+                format::size(bytes),
+                format::size(THUMBNAIL_MAX_BYTES),
+            ),
+            _ => format!(
+                "{count} miniaturas em cache · {} (limite LRU de {}).",
+                format::size(bytes),
+                format::size(THUMBNAIL_MAX_BYTES),
+            ),
+        };
+        settings_card("Cache de imagens")
+            .child(muted(summary))
+            .child(
+                row().child(
+                    outline_button("clear-thumbnail-cache", "Limpar cache de imagens")
+                        .inactive(!self.ready() || count == 0)
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.reported_thumbnails.clear();
+                            view.send(Request::ClearThumbnailCache, cx);
+                        })),
+                ),
+            )
     }
 
     fn tools_card(&self, cx: &Context<Self>) -> Div {

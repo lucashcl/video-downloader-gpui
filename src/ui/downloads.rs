@@ -286,6 +286,9 @@ impl Desktop {
     /// Informa ao worker apenas as miniaturas visíveis (com pequena margem) para manter VRAM baixa.
     pub(super) fn sync_visible_thumbnails(&mut self) {
         const MARGIN: usize = 4;
+        if self.page != Page::Downloads {
+            return;
+        }
         let len = self.list_entries.len();
         let start = self.visible_range.start.saturating_sub(MARGIN).min(len);
         let end = self.visible_range.end.saturating_add(MARGIN).min(len);
