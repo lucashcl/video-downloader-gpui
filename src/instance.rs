@@ -8,13 +8,12 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use directories::ProjectDirs;
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
 use tokio::sync::watch;
 
 #[cfg(windows)]
-const APP_MUTEX: &str = "dev.lucashcl.VideoDownloaderRust";
+const APP_MUTEX: &str = crate::paths::APP_ID;
 const LOCK_FILE: &str = "app.lock";
 const IPC_FILE: &str = "instance.ipc";
 const MAX_IPC_LINE_BYTES: u64 = 128;
@@ -92,7 +91,7 @@ impl Drop for InstanceGuard {
 }
 
 pub fn acquire() -> Result<InstanceOutcome> {
-    let dirs = ProjectDirs::from("dev", "lucashcl", "VideoDownloaderRust")
+    let dirs = crate::paths::project_dirs()
         .context("Não foi possível localizar as pastas do aplicativo.")?;
     acquire_at(dirs.data_local_dir(), true)
 }
@@ -171,7 +170,7 @@ fn write_ipc_file(data_dir: &Path, ipc_path: &Path, port: u16, token: &str) -> R
             .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     writeln!(temp, "{port} {token}")?;
-    temp.as_file().sync_all()?;
+    temp.flush()?;
     temp.persist(ipc_path)
         .map_err(|error| error.error)
         .context("Não foi possível gravar o arquivo de ativação.")?;

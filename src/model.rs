@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_CONCURRENT_FRAGMENTS: usize = 32;
 pub const DEFAULT_CONCURRENT_FRAGMENTS: usize = 4;
-pub const QUEUE_LIMIT: usize = 64;
-pub const PAGE_SIZE: usize = 25;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Settings {
@@ -96,11 +94,6 @@ pub fn recommended_height(options: &[QualityOption]) -> Option<u32> {
         .or_else(|| heights.min())
 }
 
-/// Rótulo de uma resolução: "1080p".
-pub fn height_label(height: u32) -> String {
-    format!("{height}p")
-}
-
 const fn default_auto_update() -> bool {
     true
 }
@@ -175,6 +168,15 @@ impl Format {
             Self::Audio => "MP3",
         }
     }
+
+    /// Extensão esperada do arquivo final no sistema de arquivos.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Video => "mp4",
+            Self::Audio => "mp3",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -204,88 +206,16 @@ pub enum FileState {
     Missing,
 }
 
-/// Filtro da lista de downloads.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Filter {
-    #[default]
-    All,
-    Active,
-    Completed,
-    Failed,
-}
-
-impl Filter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Active, Self::Completed, Self::Failed];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::All => "Todos",
-            Self::Active => "Em andamento",
-            Self::Completed => "Concluídos",
-            Self::Failed => "Com erro",
-        }
-    }
-
-    #[must_use]
-    pub const fn accepts(self, status: &Status) -> bool {
-        match self {
-            Self::All => true,
-            Self::Active => status.is_active(),
-            Self::Completed => matches!(status, Status::Completed(_)),
-            Self::Failed => matches!(status, Status::Failed(_)),
-        }
-    }
-
-    /// O filtro que a lista deve usar: "Todos" quando os filtros estão escondidos (menos de
-    /// `FILTERS_FROM` downloads) ou quando o filtro escolhido ficou sem itens.
-    #[must_use]
-    pub const fn or_all(self, total: usize, count: usize) -> Self {
-        if total < FILTERS_FROM || count == 0 {
-            Self::All
-        } else {
-            self
-        }
-    }
-}
-
-/// Filtros e busca só aparecem a partir deste número de downloads.
-pub const FILTERS_FROM: usize = 5;
-
-/// Normaliza uma consulta de busca uma única vez para reutilização em loops de filtragem.
-#[must_use]
-pub fn normalize_query(query: &str) -> String {
-    query.trim().to_lowercase()
-}
-
-/// Busca simples por título ou link usando uma consulta já normalizada por [`normalize_query`].
-#[must_use]
-pub fn matches_normalized_query(item: &Download, normalized: &str) -> bool {
-    normalized.is_empty()
-        || item.url.to_lowercase().contains(normalized)
-        || item
-            .title
-            .as_deref()
-            .is_some_and(|title| title.to_lowercase().contains(normalized))
-}
-
-/// Busca simples por título ou link, sem diferenciar maiúsculas.
-#[cfg(test)]
-#[must_use]
-pub fn matches_query(item: &Download, query: &str) -> bool {
-    matches_normalized_query(item, &normalize_query(query))
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Download {
     #[serde(skip)]
     pub id: i64,
-    pub url: String,
+    pub url: Arc<str>,
     pub format: Format,
-    pub folder: PathBuf,
+    pub folder: Arc<Path>,
     pub title: Option<Arc<str>>,
     #[serde(default)]
-    pub thumbnail_url: Option<String>,
+    pub thumbnail_url: Option<Arc<str>>,
     pub status: Status,
     #[serde(skip)]
     pub progress: u8,
@@ -328,16 +258,16 @@ pub fn now() -> i64 {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Metadata {
     pub title: Arc<str>,
-    pub author: Option<String>,
+    pub author: Option<Arc<str>>,
     #[serde(default)]
-    pub thumbnail_url: Option<String>,
+    pub thumbnail_url: Option<Arc<str>>,
     /// Duração em segundos, quando a fonte informa (o oEmbed do `YouTube` não informa).
     #[serde(default)]
     pub duration: Option<f64>,
     /// Resoluções disponíveis, da maior para a menor. `None` quando a consulta não listou os
     /// formatos (oEmbed ou cache antigo).
     #[serde(default)]
-    pub qualities: Option<Vec<QualityOption>>,
+    pub qualities: Option<Arc<[QualityOption]>>,
     /// Altura do formato escolhido pelo `yt-dlp`, durante o download.
     #[serde(default)]
     pub height: Option<u32>,
@@ -350,13 +280,13 @@ pub enum Preview {
     Failed(String),
 }
 
-pub fn youtube_thumbnail(url: &str) -> Option<String> {
+pub fn youtube_thumbnail(url: &str) -> Option<Arc<str>> {
     let id = url.strip_prefix("https://www.youtube.com/watch?v=")?;
     (id.len() == 11
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)))
-    .then(|| format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+    .then(|| Arc::from(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")))
 }
 
 /// Indica se vale consultar a prévia enquanto o usuário digita: um link válido com domínio
@@ -413,6 +343,14 @@ pub fn video_url(input: &str) -> Result<Url> {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) =>
         {
+            // Fast path: already canonical YouTube watch URL with no extra parameters/fragment.
+            if url
+                .as_str()
+                .strip_prefix("https://www.youtube.com/watch?v=")
+                == Some(id.as_str())
+            {
+                return Ok(url);
+            }
             Ok(Url::parse(&format!(
                 "https://www.youtube.com/watch?v={id}"
             ))?)
@@ -455,46 +393,6 @@ mod tests {
         assert_eq!(recommended_height(&[]), None);
         assert_eq!(DefaultQuality::P720.max_height(), Some(720));
         assert_eq!(DefaultQuality::Ask.max_height(), None);
-    }
-
-    #[test]
-    fn falls_back_to_all_when_filters_hide_or_empty() {
-        assert_eq!(Filter::Failed.or_all(5, 1), Filter::Failed);
-        assert_eq!(Filter::Failed.or_all(5, 0), Filter::All);
-        assert_eq!(Filter::Completed.or_all(4, 4), Filter::All);
-        assert_eq!(Filter::All.or_all(0, 0), Filter::All);
-    }
-
-    #[test]
-    fn filters_and_searches_downloads() {
-        let item = Download {
-            id: 1,
-            url: "https://example.org/clip".into(),
-            format: Format::Video,
-            folder: PathBuf::from("/media"),
-            title: Some("Aula de Música".into()),
-            thumbnail_url: None,
-            status: Status::Failed("ERROR: falhou".into()),
-            progress: 0,
-            created_at: None,
-            finished_at: None,
-            duration: None,
-            speed: None,
-            eta: None,
-            file: FileState::Unknown,
-            max_height: None,
-            subtitles: false,
-            height: None,
-        };
-        assert!(Filter::All.accepts(&item.status));
-        assert!(Filter::Failed.accepts(&item.status));
-        assert!(!Filter::Completed.accepts(&item.status));
-        assert!(!Filter::Active.accepts(&item.status));
-        assert!(Filter::Active.accepts(&Status::Pending));
-        assert!(matches_query(&item, "  música "));
-        assert!(matches_query(&item, "EXAMPLE.org"));
-        assert!(matches_query(&item, ""));
-        assert!(!matches_query(&item, "outro"));
     }
 
     #[test]
@@ -548,5 +446,11 @@ mod tests {
         ] {
             assert!(video_url(url).is_err());
         }
+    }
+
+    #[test]
+    fn format_extension_matches_expected_containers() {
+        assert_eq!(Format::Video.extension(), "mp4");
+        assert_eq!(Format::Audio.extension(), "mp3");
     }
 }

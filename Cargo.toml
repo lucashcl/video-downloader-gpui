@@ -1,6 +1,6 @@
 [package]
 name = "videodownloader-desktop"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 publish = false
@@ -11,8 +11,8 @@ directories = "6"
 gpui-kit = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 open = "5"
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }
-reqwest = { version = "0.13", features = ["query"] }
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "kill-on-drop"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "query"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -20,15 +20,27 @@ sha2 = "0.11"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 toml = "1"
-zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [profile.dev]
 debug = 0
 
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[target.'cfg(unix)'.dependencies]
+process-wrap = { version = "10", default-features = false, features = ["process-group"] }
+
 [target.'cfg(windows)'.dependencies]
+process-wrap = { version = "10", default-features = false, features = ["creation-flags", "job-object"] }
 single-instance = "0.3"
 tray-icon = "0.21"
 windows = { version = "0.62.2", default-features = false, features = ["Win32_System_Threading"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

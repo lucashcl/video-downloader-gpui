@@ -42,7 +42,11 @@ impl TrayHandle {
     )]
     pub fn remove(self) {
         #[cfg(windows)]
-        drop(self.icon);
+        {
+            tray_icon::TrayIconEvent::set_event_handler(None::<fn(tray_icon::TrayIconEvent)>);
+            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
+            drop(self.icon);
+        }
     }
 }
 
@@ -68,6 +72,20 @@ pub fn start() -> Option<(TrayHandle, mpsc::UnboundedReceiver<TrayCommand>)> {
         return None;
     }
 
+    let tray_icon = match TrayIconBuilder::new()
+        .with_tooltip("Video Downloader")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .build()
+    {
+        Ok(tray_icon) => tray_icon,
+        Err(error) => {
+            eprintln!("Não foi possível criar o ícone na bandeja. {error:#}");
+            return None;
+        }
+    };
+
     let (tx, rx) = mpsc::unbounded_channel();
     let icon_tx = tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| match event {
@@ -89,20 +107,6 @@ pub fn start() -> Option<(TrayHandle, mpsc::UnboundedReceiver<TrayCommand>)> {
             let _ = tx.send(command);
         }
     }));
-
-    let tray_icon = match TrayIconBuilder::new()
-        .with_tooltip("Video Downloader")
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
-        .with_icon(icon)
-        .build()
-    {
-        Ok(tray_icon) => tray_icon,
-        Err(error) => {
-            eprintln!("Não foi possível criar o ícone na bandeja. {error:#}");
-            return None;
-        }
-    };
 
     Some((TrayHandle { icon: tray_icon }, rx))
 }

@@ -11,6 +11,31 @@ use reqwest::{Client, Url};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 
 use crate::model::{Download, Format, Metadata, QualityOption};
+use crate::tools::ToolPaths;
+
+/// Especificação mínima necessária para executar um download no `yt-dlp`.
+#[derive(Clone, Debug)]
+pub struct DownloadSpec {
+    pub id: i64,
+    pub url: Arc<str>,
+    pub format: Format,
+    pub folder: Arc<Path>,
+    pub max_height: Option<u32>,
+    pub subtitles: bool,
+}
+
+impl From<&Download> for DownloadSpec {
+    fn from(item: &Download) -> Self {
+        Self {
+            id: item.id,
+            url: Arc::clone(&item.url),
+            format: item.format,
+            folder: Arc::clone(&item.folder),
+            max_height: item.max_height,
+            subtitles: item.subtitles,
+        }
+    }
+}
 
 const METADATA_LIMIT: usize = 4 * 1024 * 1024;
 const OEMBED_LIMIT: usize = 64 * 1024;
@@ -131,14 +156,19 @@ fn parse_metadata(body: &[u8]) -> Result<Metadata> {
         qualities: fields
             .formats
             .as_deref()
-            .map(|formats| qualities(formats, duration)),
+            .map(|formats| Arc::from(qualities(formats, duration))),
         height: whole(fields.height),
         title: fields.title,
-        author: fields.author_name.or(fields.uploader).or(fields.channel),
+        author: fields
+            .author_name
+            .or(fields.uploader)
+            .or(fields.channel)
+            .map(Arc::from),
         thumbnail_url: fields
             .thumbnail_url
             .or(fields.thumbnail)
-            .filter(|url| !url.is_empty() && url.len() <= 8192),
+            .filter(|url| !url.is_empty() && url.len() <= 8192)
+            .map(Arc::from),
         duration,
     })
 }
@@ -156,6 +186,7 @@ pub async fn metadata(
     http: &Client,
     url: &Url,
     formats: bool,
+    tools: &ToolPaths,
     mut cancelled: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Metadata> {
     if !formats && url.host_str() == Some("www.youtube.com") && url.path() == "/watch" {
@@ -168,7 +199,7 @@ pub async fn metadata(
             }
         }
     }
-    let mut command = yt_dlp();
+    let mut command = yt_dlp(tools);
     command
         .command_mut()
         .args(["--dump-single-json", "--skip-download", "--", url.as_str()]);
@@ -186,30 +217,14 @@ pub async fn metadata(
 }
 
 async fn youtube_metadata(http: &Client, url: &Url) -> Result<Metadata> {
-    let mut response = http
+    let response = http
         .get("https://www.youtube.com/oembed")
         .query(&[("format", "json"), ("url", url.as_str())])
         .send()
         .await?
         .error_for_status()?;
-    ensure!(
-        response
-            .content_length()
-            .is_none_or(|len| len <= OEMBED_LIMIT as u64),
-        "Resposta oEmbed muito grande."
-    );
-    let capacity = response
-        .content_length()
-        .and_then(|len| usize::try_from(len).ok())
-        .map_or(0, |len| len.min(OEMBED_LIMIT));
-    let mut body = Vec::with_capacity(capacity);
-    while let Some(chunk) = response.chunk().await? {
-        ensure!(
-            chunk.len() <= OEMBED_LIMIT - body.len(),
-            "Resposta oEmbed muito grande."
-        );
-        body.extend_from_slice(&chunk);
-    }
+    let body =
+        crate::http::read_bounded(response, OEMBED_LIMIT, "Resposta oEmbed muito grande.").await?;
     parse_metadata(&body)
 }
 
@@ -229,16 +244,17 @@ pub struct Progress {
 }
 
 pub async fn download(
-    item: &Download,
+    spec: &DownloadSpec,
     concurrent_fragments: usize,
+    tools: &ToolPaths,
     notify: impl Fn(Update),
     cancel: impl Future<Output = ()>,
 ) -> Result<Option<PathBuf>> {
-    tokio::fs::create_dir_all(&item.folder)
+    tokio::fs::create_dir_all(&spec.folder)
         .await
         .context("Não foi possível criar a pasta de saída.")?;
-    let folder = tokio::fs::canonicalize(&item.folder).await?;
-    let command = download_command(item, &folder, concurrent_fragments);
+    let folder = tokio::fs::canonicalize(&spec.folder).await?;
+    let command = download_command(spec, &folder, concurrent_fragments, tools);
 
     let path = run(
         command,
@@ -256,13 +272,18 @@ pub async fn download(
     let Some(path) = path else { return Ok(None) };
     let path = path.context("O yt-dlp não informou o caminho do arquivo final.")?;
     Ok(Some(
-        checked_output(&folder, &folder.join(path), item.id, item.format).await?,
+        checked_canonical_output(&folder, &folder.join(path), spec.id, spec.format).await?,
     ))
 }
 
-fn download_command(item: &Download, folder: &Path, concurrent_fragments: usize) -> CommandWrap {
-    let output = format!("%(title).140B [VD-%(id).48B-R{}].%(ext)s", item.id);
-    let mut command = yt_dlp();
+fn download_command(
+    spec: &DownloadSpec,
+    folder: &Path,
+    concurrent_fragments: usize,
+    tools: &ToolPaths,
+) -> CommandWrap {
+    let output = format!("%(title).140B [VD-%(id).48B-R{}].%(ext)s", spec.id);
+    let mut command = yt_dlp(tools);
     command.command_mut().current_dir(folder).args([
         "--concurrent-fragments",
         &concurrent_fragments.to_string(),
@@ -282,12 +303,12 @@ fn download_command(item: &Download, folder: &Path, concurrent_fragments: usize)
         "--output",
         &output,
     ]);
-    match item.format {
+    match spec.format {
         Format::Video => {
             // A chosen height comes first: the largest resolution up to it, then the usual
             // preferences.
             let sort = "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac";
-            let sort = match item.max_height {
+            let sort = match spec.max_height {
                 Some(height) => format!("res:{height},{sort}"),
                 None => sort.to_owned(),
             };
@@ -299,7 +320,7 @@ fn download_command(item: &Download, folder: &Path, concurrent_fragments: usize)
                 "--format-sort",
                 &sort,
             ]);
-            if item.subtitles {
+            if spec.subtitles {
                 command
                     .command_mut()
                     .args(["--embed-subs", "--sub-langs", "pt.*,en.*,-live_chat"]);
@@ -314,10 +335,10 @@ fn download_command(item: &Download, folder: &Path, concurrent_fragments: usize)
             "mp3",
         ]),
     };
-    if let Some(location) = crate::tools::ffmpeg_location() {
+    if let Some(location) = &tools.ffmpeg_dir {
         command.command_mut().arg("--ffmpeg-location").arg(location);
     }
-    command.command_mut().args(["--", &item.url]);
+    command.command_mut().args(["--", spec.url.as_ref()]);
     command
 }
 
@@ -328,6 +349,15 @@ pub async fn checked_output(
     format: Format,
 ) -> Result<PathBuf> {
     let folder = tokio::fs::canonicalize(folder).await?;
+    checked_canonical_output(&folder, path, id, format).await
+}
+
+async fn checked_canonical_output(
+    folder: &Path,
+    path: &Path,
+    id: i64,
+    format: Format,
+) -> Result<PathBuf> {
     let file = tokio::fs::symlink_metadata(path)
         .await
         .context("Não foi possível localizar o arquivo do download.")?;
@@ -336,9 +366,9 @@ pub async fn checked_output(
         "O caminho não aponta para um arquivo regular."
     );
     let path = tokio::fs::canonicalize(path).await?;
-    let suffix = format!("-R{id}].{}", format.label().to_ascii_lowercase());
+    let suffix = format!("-R{id}].{}", format.extension());
     ensure!(
-        path.parent() == Some(folder.as_path())
+        path.parent() == Some(folder)
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -348,8 +378,8 @@ pub async fn checked_output(
     Ok(path)
 }
 
-fn yt_dlp() -> CommandWrap {
-    let mut command = CommandWrap::with_new(crate::tools::yt_dlp_program(), |command| {
+fn yt_dlp(tools: &ToolPaths) -> CommandWrap {
+    let mut command = CommandWrap::with_new(&tools.yt_dlp, |command| {
         command
             .args([
                 "--ignore-config",
@@ -587,28 +617,24 @@ async fn read_line<'line>(
 mod tests {
     use super::*;
 
+    fn test_tools() -> ToolPaths {
+        ToolPaths {
+            yt_dlp: PathBuf::from("yt-dlp"),
+            ffmpeg_dir: None,
+        }
+    }
+
     #[test]
     fn passes_fragment_limit_to_yt_dlp() {
-        let item = Download {
+        let spec = DownloadSpec {
             id: 1,
             url: "https://example.org/video".into(),
             format: Format::Video,
-            folder: PathBuf::from("."),
-            title: None,
-            thumbnail_url: None,
-            status: crate::model::Status::Pending,
-            progress: 0,
-            created_at: None,
-            finished_at: None,
-            duration: None,
-            speed: None,
-            eta: None,
-            file: crate::model::FileState::Unknown,
+            folder: Path::new(".").into(),
             max_height: None,
             subtitles: false,
-            height: None,
         };
-        let mut command = download_command(&item, &item.folder, 12);
+        let mut command = download_command(&spec, &spec.folder, 12, &test_tools());
         let args: Vec<_> = command.command_mut().as_std().get_args().collect();
         assert!(
             args.windows(2)
@@ -687,27 +713,17 @@ mod tests {
 
     #[test]
     fn asks_yt_dlp_for_the_chosen_height_and_subtitles() {
-        let mut item = Download {
+        let mut spec = DownloadSpec {
             id: 1,
             url: "https://example.org/video".into(),
             format: Format::Video,
-            folder: PathBuf::from("."),
-            title: None,
-            thumbnail_url: None,
-            status: crate::model::Status::Pending,
-            progress: 0,
-            created_at: None,
-            finished_at: None,
-            duration: None,
-            speed: None,
-            eta: None,
-            file: crate::model::FileState::Unknown,
+            folder: Path::new(".").into(),
             max_height: Some(720),
             subtitles: true,
-            height: None,
         };
-        let args = |item: &Download| -> Vec<String> {
-            let mut command = download_command(item, &item.folder, 4);
+        let tools = test_tools();
+        let args = |spec: &DownloadSpec| -> Vec<String> {
+            let mut command = download_command(spec, &spec.folder, 4, &tools);
             command
                 .command_mut()
                 .as_std()
@@ -715,16 +731,16 @@ mod tests {
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect()
         };
-        let video = args(&item);
+        let video = args(&spec);
         assert!(
             video
                 .iter()
                 .any(|arg| arg.starts_with("res:720,vcodec:h264"))
         );
         assert!(video.iter().any(|arg| arg == "--embed-subs"));
-        item.max_height = None;
-        item.subtitles = false;
-        let best = args(&item);
+        spec.max_height = None;
+        spec.subtitles = false;
+        let best = args(&spec);
         assert!(best.iter().any(|arg| arg.starts_with("vcodec:h264")));
         assert!(!best.iter().any(|arg| arg == "--embed-subs"));
     }

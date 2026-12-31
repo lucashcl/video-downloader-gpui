@@ -3,6 +3,9 @@
 //! As datas usam o deslocamento UTC local informado pelo worker, sem depender de
 //! uma biblioteca de fuso horário.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
 const DAY: i64 = 86_400;
 
 /// Grupo de data da lista de downloads, na ordem em que aparece.
@@ -74,7 +77,12 @@ pub fn time(timestamp: i64, offset: i64) -> String {
 pub fn date_time(timestamp: i64, offset: i64) -> String {
     let local = timestamp.saturating_add(offset);
     let (year, month, day) = civil_from_days(local.div_euclid(DAY));
-    format!("{day:02}/{month:02}/{year} às {}", time(timestamp, offset))
+    let seconds = local.rem_euclid(DAY);
+    format!(
+        "{day:02}/{month:02}/{year} às {:02}:{:02}",
+        seconds / 3_600,
+        seconds % 3_600 / 60
+    )
 }
 
 /// Quando terminou, como na lista compacta: `agora` ou `há 12 min` na última hora do mesmo
@@ -91,21 +99,18 @@ pub fn when(timestamp: i64, now: i64, offset: i64) -> String {
     time(timestamp, offset)
 }
 
-/// Número com uma casa decimal e vírgula, como em `45,3`.
-fn decimal(value: f64) -> String {
-    format!("{value:.1}").replace('.', ",")
-}
-
-/// Tamanho legível em unidades binárias: `512 B`, `1,5 KB`, `45,3 MB`.
-#[must_use]
+/// Escreve tamanho legível em unidades binárias (`512 B`, `1,5 KB`, `45,3 MB`) em `buf`.
 #[expect(
     clippy::cast_precision_loss,
-    reason = "file sizes are formatted to one decimal place for display"
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "file sizes are non-negative and formatted to one decimal place for display"
 )]
-pub fn size(bytes: u64) -> String {
+fn write_size(buf: &mut String, bytes: u64) {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
-        return format!("{bytes} B");
+        let _ = write!(buf, "{bytes} B");
+        return;
     }
     let mut value = bytes as f64 / 1024.;
     let mut unit = 0;
@@ -113,7 +118,16 @@ pub fn size(bytes: u64) -> String {
         value /= 1024.;
         unit += 1;
     }
-    format!("{} {}", decimal(value), UNITS[unit])
+    let tenths = (value * 10.).round() as u64;
+    let _ = write!(buf, "{},{} {}", tenths / 10, tenths % 10, UNITS[unit]);
+}
+
+/// Tamanho legível em unidades binárias: `512 B`, `1,5 KB`, `45,3 MB`.
+#[must_use]
+pub fn size(bytes: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_size(&mut out, bytes);
+    out
 }
 
 #[must_use]
@@ -123,8 +137,22 @@ pub fn size(bytes: u64) -> String {
     reason = "bytes_per_second is checked finite and non-negative before casting"
 )]
 pub fn speed(bytes_per_second: f64) -> Option<String> {
-    (bytes_per_second.is_finite() && bytes_per_second >= 0.)
-        .then(|| format!("{}/s", size(bytes_per_second as u64)))
+    (bytes_per_second.is_finite() && bytes_per_second >= 0.).then(|| {
+        let mut out = String::with_capacity(14);
+        write_size(&mut out, bytes_per_second as u64);
+        out.push_str("/s");
+        out
+    })
+}
+
+/// Resumo do cache de miniaturas: `7 miniaturas, 1,2 MB de 16,0 MB.`
+#[must_use]
+pub fn thumbnail_cache(count: usize, bytes: u64, limit: u64) -> String {
+    match count {
+        0 => "Nenhuma miniatura salva.".into(),
+        1 => format!("1 miniatura, {} de {}.", size(bytes), size(limit)),
+        _ => format!("{count} miniaturas, {} de {}.", size(bytes), size(limit)),
+    }
 }
 
 /// Tempo restante estimado: `cerca de 1 min restante`, `cerca de 3 min restantes`.
@@ -147,6 +175,12 @@ pub fn remaining(seconds: u64) -> String {
             seconds % 3_600 / 60
         ),
     }
+}
+
+/// Rótulo de uma resolução: `"1080p"`.
+#[must_use]
+pub fn height_label(height: u32) -> String {
+    format!("{height}p")
 }
 
 /// Duração de mídia: `3:07` ou `1:02:03`.
@@ -231,16 +265,24 @@ const KNOWN_ERRORS: &[(&[&str], &str)] = &[
     ),
 ];
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Resume um erro numa frase: a causa em linguagem simples quando é conhecida, senão a
 /// primeira linha sem os prefixos do `yt-dlp`.
 #[must_use]
-pub fn error_summary(error: &str) -> String {
-    let lower = error.to_lowercase();
-    if let Some((_, text)) = KNOWN_ERRORS
-        .iter()
-        .find(|(patterns, _)| patterns.iter().any(|pattern| lower.contains(pattern)))
-    {
-        return (*text).to_owned();
+pub fn error_summary(error: &str) -> Cow<'static, str> {
+    if let Some((_, text)) = KNOWN_ERRORS.iter().find(|(patterns, _)| {
+        patterns
+            .iter()
+            .any(|pattern| contains_ascii_ignore_case(error, pattern))
+    }) {
+        return Cow::Borrowed(text);
     }
     let line = error
         .lines()
@@ -263,7 +305,7 @@ pub fn error_summary(error: &str) -> String {
     if summary.len() < text.len() {
         summary.push('…');
     }
-    summary
+    Cow::Owned(summary)
 }
 
 #[cfg(test)]
@@ -306,6 +348,19 @@ mod tests {
         assert_eq!(when(now - 2 * 3_600, now, BRT), "07:00");
         assert_eq!(when(now - DAY, now, BRT), "09:00");
         assert_eq!(when(now - 3 * DAY, now, BRT), "09:00");
+    }
+
+    #[test]
+    fn summarizes_thumbnail_cache() {
+        assert_eq!(thumbnail_cache(0, 0, 16 << 20), "Nenhuma miniatura salva.");
+        assert_eq!(
+            thumbnail_cache(1, 1_536, 16 << 20),
+            "1 miniatura, 1,5 KB de 16,0 MB."
+        );
+        assert_eq!(
+            thumbnail_cache(7, 1_536, 16 << 20),
+            "7 miniaturas, 1,5 KB de 16,0 MB."
+        );
     }
 
     #[test]
