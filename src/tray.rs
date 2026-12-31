@@ -43,8 +43,8 @@ impl TrayHandle {
     pub fn remove(self) {
         #[cfg(windows)]
         {
-            tray_icon::TrayIconEvent::set_event_handler(None);
-            tray_icon::menu::MenuEvent::set_event_handler(None);
+            tray_icon::TrayIconEvent::set_event_handler(None::<fn(tray_icon::TrayIconEvent)>);
+            tray_icon::menu::MenuEvent::set_event_handler(None::<fn(tray_icon::menu::MenuEvent)>);
             drop(self.icon);
         }
     }
